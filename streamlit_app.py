@@ -1,27 +1,11 @@
+import os
 import streamlit as st
-import pandas as pd
-from datetime import datetime, timedelta, timezone
-import hashlib
 
-# ── Streamlit page config ──
-st.set_page_config(
-    page_title="A4 · Meter Health & Replacement — Demo",
-    layout="wide",
-)
+ES_URL = os.environ.get("ES_URL", "")
+API_KEY = os.environ.get("API_KEY", "")
 
-st.title("A4 · Meter Health & Replacement — Demo Dashboard")
-st.caption("Demo mode — India reference dummy data · no production values used")
-
-# ── Connection via Streamlit Secrets (no credentials in code) ──
-ES_URL = st.secrets.get("ES_URL", "https://your-project.es.eu-central-1.aws.elastic.cloud")
-API_KEY = st.secrets.get("API_KEY", "REPLACE_WITH_STREAMLIT_SECRET")
-
-if "REPLACE_WITH" in API_KEY:
-    st.warning(
-        "Add your Elastic Cloud endpoint and API key in Streamlit Secrets "
-        "(Settings → Secrets → `ES_URL` and `API_KEY`). "
-        "The app will not connect until then."
-    )
+if not ES_URL or not API_KEY:
+    st.error("Missing ES_URL or API_KEY environment variables. Add them in Render → Environment.")
     st.stop()
 
 from elasticsearch import Elasticsearch

@@ -1,4 +1,8 @@
 import os
+from datetime import datetime, timedelta, timezone
+from collections import defaultdict
+import hashlib
+import pandas as pd
 import streamlit as st
 
 ES_URL = os.environ.get("ES_URL", "")
@@ -11,6 +15,10 @@ if not ES_URL or not API_KEY:
 from elasticsearch import Elasticsearch
 
 es = Elasticsearch(ES_URL, api_key=API_KEY)
+
+st.set_page_config(page_title="A4 · Meter Health & Replacement — Demo", layout="wide")
+st.title("A4 · Meter Health & Replacement — Demo Dashboard")
+st.caption("Demo mode — India reference dummy data · no production values used")
 
 # ── Demo config (all dummy, India reference) ──
 ALARM_INDEX = "wm_alarm-2026.12"
@@ -36,19 +44,27 @@ DEFAULT_WARNING = 90
 
 NOW = datetime.now(timezone.utc)
 
+
 # ── Helpers ──
 def demo_install_date(usn: str, model: str) -> datetime:
     seed = int(hashlib.md5(f"{usn}|{model}".encode()).hexdigest()[:8], 16)
     years_ago = (seed % 1000) / 100.0
     return NOW - timedelta(days=years_ago * 365.25)
 
+
 def timeline_band(days: int) -> str:
-    if days <= 0:      return "Overdue — replace now"
-    if days <= 30:     return "0–30 days"
-    if days <= 90:     return "30–90 days"
-    if days <= 180:    return "90–180 days"
-    if days <= 365:    return "180–365 days"
+    if days <= 0:
+        return "Overdue — replace now"
+    if days <= 30:
+        return "0–30 days"
+    if days <= 90:
+        return "30–90 days"
+    if days <= 180:
+        return "90–180 days"
+    if days <= 365:
+        return "180–365 days"
     return "> 1 year"
+
 
 # ── Query the alarm index ──
 resp = es.search(
@@ -75,7 +91,6 @@ docs_resp = es.search(index=ALARM_INDEX, size=100, query={"match_all": {}})
 docs = [d["_source"] for d in docs_resp["hits"]["hits"]]
 
 # Group alarms by MSN for the health score
-from collections import defaultdict
 by_msn = defaultdict(list)
 for d in docs:
     by_msn[d["MSN"]].append(d)

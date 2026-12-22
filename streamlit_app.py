@@ -115,7 +115,7 @@ if report.details:
                 st.caption(det["note"])
             try:
                 df = pd.DataFrame(det["rows"], columns=det["columns"])
-                st.dataframe(df, use_container_width=True)
+                st.dataframe(df, width="stretch")
             except Exception as e:
                 st.warning(f"Could not render table: {e}")
 

@@ -143,12 +143,39 @@ def pick_elastic(servers, *keywords):
 
 
 # ── Elasticsearch response helpers ──
-def agg(resp: dict, *path):
+def agg(resp, *path):
+    """Walk the response by key path, checking both top-level and `aggregations`.
+
+    Handles:
+      agg(resp, "latest")                       → resp["aggregations"]["latest"]
+      agg(resp, "cls")                          → resp["aggregations"]["cls"]
+      agg(resp, "cls", "m")                     → resp["aggregations"]["cls"]["buckets"][0]["m"]  ← no, this is not right
+      agg(bucket_dict, "failed", "m")           → bucket["failed"]["m"]["value"]  ← no, this is not right either
+
+    Real usage in A4:
+      agg(s0, "latest")                         → max agg node (a dict)
+      agg(res, "health overview")               → whole response (via run_parallel result)
+      agg(res.get("health overview") or {}, "cls")  → the filters agg (a dict with buckets)
+      agg(bat_res, "n")                         → cardinality agg node
+      agg(bat_res, "m")                         → terms agg node (has buckets)
+      agg(d, "model")                           → terms agg node
+      agg(fr, "n")                              → cardinality node
+      agg(fr, "m")                              → terms node
+      agg({"aggregations": b}, "failed", "m")   → the sub-agg "m" inside bucket's "failed"
+    """
     node = resp or {}
     for p in path:
         if not isinstance(node, dict):
             return None
-        node = node.get(p)
+        # 1. Direct key (bucket sub-aggs, or explicit {"aggregations": b})
+        if p in node:
+            node = node[p]
+            continue
+        # 2. Inside "aggregations" (top-level response shape)
+        if "aggregations" in node and isinstance(node["aggregations"], dict) and p in node["aggregations"]:
+            node = node["aggregations"][p]
+            continue
+        return None
     return node
 
 

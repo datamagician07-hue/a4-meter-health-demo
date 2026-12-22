@@ -180,10 +180,24 @@ def agg(resp, *path):
 
 
 def buckets(node):
+    """Return a list of bucket dicts from an aggregation node.
+
+    Handles both shapes Elasticsearch returns:
+      · terms agg → buckets is a list of {"key": ..., "doc_count": ..., sub-aggs...}
+      · filters agg → buckets is a dict {key: {"doc_count": ..., sub-aggs...}}
+
+    For the dict shape, this returns [{"key": key, **bucket}, ...] so the caller can always
+    do bucket["key"], bucket["doc_count"], sub(bucket, "m"), etc. — one shape to code against.
+    """
     if not node:
         return []
     if isinstance(node, dict):
-        return node.get("buckets") or []
+        b = node.get("buckets")
+        if isinstance(b, list):
+            return b
+        if isinstance(b, dict):
+            # filters agg shape — normalise to list with "key" field
+            return [{"key": k, **(v or {})} for k, v in b.items()]
     return []
 
 

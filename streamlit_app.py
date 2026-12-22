@@ -1,215 +1,126 @@
 import os
-from datetime import datetime, timedelta, timezone
-from collections import defaultdict
-import hashlib
-import pandas as pd
+import sys
+import importlib.util
 import streamlit as st
+import pandas as pd
 
+# ── Read connection from Render environment ──
 ES_URL = os.environ.get("ES_URL", "")
 API_KEY = os.environ.get("API_KEY", "")
+
+st.set_page_config(page_title="A4 · Meter Health & Replacement — Real build() on Render", layout="wide")
+st.title("A4 · Meter Health & Replacement — Real build() on Render")
+st.caption("Demo mode — India reference dummy data · real A4 logic executed via core_stub")
 
 if not ES_URL or not API_KEY:
     st.error("Missing ES_URL or API_KEY environment variables. Add them in Render → Environment.")
     st.stop()
 
-from elasticsearch import Elasticsearch
+# ── Import the stub and expose its helpers as globals for the A4 module ──
+import core_stub
+for name in dir(core_stub):
+    if not name.startswith("_"):
+        setattr(sys.modules[__name__], name, getattr(core_stub, name))
 
-es = Elasticsearch(ES_URL, api_key=API_KEY)
+# ── Load the A4 file and make the stub helpers visible inside it ──
+spec = importlib.util.spec_from_file_location("a4", os.path.join(os.path.dirname(__file__), "A4_meter_health_replacement.py"))
+a4 = importlib.util.module_from_spec(spec)
+for name in dir(core_stub):
+    if not name.startswith("_"):
+        setattr(a4, name, getattr(core_stub, name))
+spec.loader.exec_module(a4)
 
-st.set_page_config(page_title="A4 · Meter Health & Replacement — Demo", layout="wide")
-st.title("A4 · Meter Health & Replacement — Demo Dashboard")
-st.caption("Demo mode — India reference dummy data · no production values used")
+# ── Build the servers list (one ElasticCloudServer pointing at Render env) ──
+server = core_stub.ElasticCloudServer(name="Elastic Search - HES", url=ES_URL, api_key=API_KEY)
+servers = [server]
 
-# ── Demo config (all dummy, India reference) ──
-ALARM_INDEX = "wm_alarm-2026.12"
-READS_INDEX = "ami-wat-daily-readings"
-MASTER_INDEX = "wmamiagg-2026.12"
+# ── Call the real build(servers) ──
+st.info("Running the real A4 build(servers)…")
+try:
+    report = a4.build(servers)
+except Exception as e:
+    st.error(f"build() failed: {type(e).__name__}: {e}")
+    st.exception(e)
+    st.stop()
 
-HIGH_RISK_SCORE = 40
-MEDIUM_RISK_SCORE = 25
+st.success("build() completed — rendering the Report below.")
 
-MODEL_LIFE_YEARS = {
-    "MOD-WTR-IND-A": 10,
-    "MOD-WTR-IND-B": 10,
-    "MOD-WTR-IND-C": 8,
-}
-DEFAULT_LIFE = 10
+# ── Banner ──
+for b in report.banner:
+    st.warning(b)
 
-MODEL_WARNING_DAYS = {
-    "MOD-WTR-IND-A": 90,
-    "MOD-WTR-IND-B": 90,
-    "MOD-WTR-IND-C": 60,
-}
-DEFAULT_WARNING = 90
+# ── Subject + summary ──
+if report.subject:
+    st.code(report.subject, language="text")
+if report.summary:
+    st.subheader("Summary")
+    for s in report.summary:
+        st.markdown(f"- {s}")
 
-NOW = datetime.now(timezone.utc)
+# ── KPI cards ──
+if report.kpis:
+    cols = st.columns(min(len(report.kpis), 6))
+    for i, k in enumerate(report.kpis):
+        with cols[i % 6]:
+            st.metric(k["label"], k["value"], help=f"unit: {k.get('unit') or '—'}")
 
+# ── Issues ──
+if report.issues:
+    st.subheader("Data issues")
+    for i in report.issues:
+        st.info(i)
 
-# ── Helpers ──
-def demo_install_date(usn: str, model: str) -> datetime:
-    seed = int(hashlib.md5(f"{usn}|{model}".encode()).hexdigest()[:8], 16)
-    years_ago = (seed % 1000) / 100.0
-    return NOW - timedelta(days=years_ago * 365.25)
+# ── Sections ──
+for sec in report.sections:
+    st.divider()
+    st.subheader(sec["heading"])
+    st.markdown(sec["markdown"])
 
+# ── Charts ──
+if report.charts:
+    st.divider()
+    st.subheader("Charts")
+    for ch in report.charts:
+        st.markdown(f"**{ch['title']}**")
+        rows = ch["rows"] or []
+        if not rows:
+            st.write("_(no data)_")
+            continue
+        try:
+            df = pd.DataFrame(rows)
+            if df.shape[1] >= 2:
+                df = df.iloc[:, :2]
+                df.columns = ["label", "value"]
+                df = df.set_index("label")
+                if ch["kind"] in ("hbar", "bar", "stacked"):
+                    st.bar_chart(df)
+                elif ch["kind"] == "line":
+                    st.line_chart(df)
+                elif ch["kind"] == "donut":
+                    st.bar_chart(df)
+                else:
+                    st.bar_chart(df)
+            else:
+                st.dataframe(df)
+        except Exception as e:
+            st.warning(f"Chart could not render: {e}")
 
-def timeline_band(days: int) -> str:
-    if days <= 0:
-        return "Overdue — replace now"
-    if days <= 30:
-        return "0–30 days"
-    if days <= 90:
-        return "30–90 days"
-    if days <= 180:
-        return "90–180 days"
-    if days <= 365:
-        return "180–365 days"
-    return "> 1 year"
+# ── Detail tables (drill-downs) ──
+if report.details:
+    st.divider()
+    st.subheader("Drill-downs")
+    for det in report.details:
+        with st.expander(f"{det['label']} — {det['total']} rows", expanded=False):
+            if det.get("note"):
+                st.caption(det["note"])
+            try:
+                df = pd.DataFrame(det["rows"], columns=det["columns"])
+                st.dataframe(df, use_container_width=True)
+            except Exception as e:
+                st.warning(f"Could not render table: {e}")
 
-
-# ── Query the alarm index ──
-resp = es.search(
-    index=ALARM_INDEX,
-    size=0,
-    track_total_hits=True,
-    aggs={
-        "by_class": {"terms": {"field": "AlarmDescription.keyword", "size": 20}},
-        "by_model": {"terms": {"field": "MaterialCode.keyword", "size": 20}},
-        "by_account_class": {"terms": {"field": "AccountClassDesc.keyword", "size": 10}},
-        "battery_low": {"filter": {"match_phrase": {"AlarmDescription": "battery"}}},
-        "hardware_fail": {"filter": {"match_phrase": {"AlarmDescription": "hardware"}}},
-        "temporary": {"filter": {"match_phrase": {"AlarmDescription": "temporary"}}},
-    },
-)
-
-total_alarms = resp["hits"]["total"]["value"]
-battery_low = resp["aggregations"]["battery_low"]["doc_count"]
-hardware_fail = resp["aggregations"]["hardware_fail"]["doc_count"]
-temporary_err = resp["aggregations"]["temporary"]["doc_count"]
-
-# ── Fetch all alarm docs (dummy dataset is small) ──
-docs_resp = es.search(index=ALARM_INDEX, size=100, query={"match_all": {}})
-docs = [d["_source"] for d in docs_resp["hits"]["hits"]]
-
-# Group alarms by MSN for the health score
-by_msn = defaultdict(list)
-for d in docs:
-    by_msn[d["MSN"]].append(d)
-
-# ── Score each meter (simplified A4 logic) ──
-scored = []
-for msn, alarms in by_msn.items():
-    meta = alarms[0]
-    battery = sum(1 for a in alarms if "BATTERY" in a["AlarmDescription"].upper())
-    hardware = sum(1 for a in alarms if "HARDWARE" in a["AlarmDescription"].upper())
-    temp = sum(1 for a in alarms if "TEMPORARY" in a["AlarmDescription"].upper())
-    temperature_err = sum(1 for a in alarms if "TEMPERATURE" in a["AlarmDescription"].upper())
-    air = sum(1 for a in alarms if "AIR IN PIPE" in a["AlarmDescription"].upper())
-
-    score = 0
-    if battery:
-        score += 50 + min(20, battery)
-    score += min(20, temp * 2)
-    score += min(15, temperature_err * 3)
-    score += min(15, air * 3)
-
-    install = demo_install_date(meta.get("USN", ""), meta.get("MaterialCode", ""))
-    life_years = MODEL_LIFE_YEARS.get(meta.get("MaterialCode", ""), DEFAULT_LIFE)
-    expected_end = install + timedelta(days=life_years * 365.25)
-    days_to_end = (expected_end - NOW).days
-
-    scored.append({
-        "MSN": msn,
-        "USN": meta.get("USN", "—"),
-        "ContractAccount": meta.get("ContractAccount", "—"),
-        "PremiseType": meta.get("PremiseType", "—"),
-        "MaterialCode": meta.get("MaterialCode", "—"),
-        "AlarmCount": len(alarms),
-        "Score": score,
-        "Risk": "High" if score >= HIGH_RISK_SCORE else ("Medium" if score >= MEDIUM_RISK_SCORE else "Low"),
-        "InstallDate": install.date().isoformat(),
-        "AgeYears": round((NOW - install).days / 365.25, 1),
-        "DaysToReplacement": days_to_end,
-        "TimelineBand": timeline_band(days_to_end),
-        "Lat": meta.get("geoloc", {}).get("lat"),
-        "Lon": meta.get("geoloc", {}).get("lon"),
-    })
-
-df = pd.DataFrame(scored).sort_values("Score", ascending=False)
-
-high_risk = int((df["Risk"] == "High").sum())
-medium_risk = int((df["Risk"] == "Medium").sum())
-overdue = int((df["DaysToReplacement"] <= 0).sum())
-
-# ── KPI Cards ──
-col1, col2, col3, col4, col5, col6 = st.columns(6)
-col1.metric("Total alarms (demo)", total_alarms)
-col2.metric("Battery-low alarms", battery_low)
-col3.metric("Hardware failures", hardware_fail)
-col4.metric("High-risk meters", high_risk)
-col5.metric("Medium-risk meters", medium_risk)
-col6.metric("Overdue (install date)", overdue)
-
-st.divider()
-
-# ── Section 1: Fleet health by alarm class ──
-st.subheader("1 · Fleet health — alarms by class")
-class_df = pd.DataFrame(
-    [(b["key"], b["doc_count"]) for b in resp["aggregations"]["by_class"]["buckets"]],
-    columns=["Alarm class", "Alarms"],
-)
-st.bar_chart(class_df.set_index("Alarm class"))
-
-# ── Section 2: Ranked meters ──
-st.subheader("2 · Meters ranked by health score")
-st.dataframe(
-    df[["MSN", "USN", "ContractAccount", "PremiseType", "MaterialCode",
-        "Score", "Risk", "AgeYears", "DaysToReplacement", "TimelineBand"]],
-    use_container_width=True,
-)
-
-# ── Section 3: Timeline bands ──
-st.subheader("3 · Replacement timeline (installation-date based — demo dates)")
-bands = [
-    "Overdue — replace now", "0–30 days", "30–90 days",
-    "90–180 days", "180–365 days", "> 1 year",
-]
-band_counts = df["TimelineBand"].value_counts().reindex(bands).fillna(0).astype(int)
-band_df = pd.DataFrame({"Band": band_counts.index, "Meters": band_counts.values})
-st.bar_chart(band_df.set_index("Band"))
-
-# ── Section 4: Fleet replacement forecast ──
-st.subheader("4 · Fleet replacement forecast (uniform distribution)")
-master_resp = es.search(
-    index=MASTER_INDEX,
-    size=0,
-    aggs={"by_model": {"terms": {"field": "MATERIALCODE.keyword", "size": 20}}},
-)
-fleet_rows = []
-for b in master_resp["aggregations"]["by_model"]["buckets"]:
-    model = b["key"]
-    installed = b["doc_count"]
-    life = MODEL_LIFE_YEARS.get(model, DEFAULT_LIFE)
-    annual = round(installed / life)
-    fleet_rows.append({
-        "Model": model,
-        "Installed (docs)": installed,
-        "Expected life (yr)": life,
-        "Annual demand": annual,
-        "Monthly": round(annual / 12, 1),
-        "Weekly": round(annual / 52, 1),
-    })
-st.dataframe(pd.DataFrame(fleet_rows), use_container_width=True)
-
-# ── Section 5: Map ──
-st.subheader("5 · Meter locations — India reference coordinates (demo)")
-map_df = df.dropna(subset=["Lat", "Lon"])[["Lat", "Lon"]].rename(
-    columns={"Lat": "lat", "Lon": "lon"}
-)
-st.map(map_df)
-
-st.divider()
-st.caption(
-    "Demo mode — installation dates are deterministic placeholders (hash of USN + model) "
-    "across 0–10 years. Replace with real SAP dates when available. "
-    "All values are India-reference dummy data; no production data used."
-)
+# ── Facts ──
+if report.facts:
+    st.divider()
+    st.subheader("Facts (LLM grounding reference)")
+    st.json(report.facts)

@@ -63,14 +63,21 @@ class Elastic:
         return self._fields_cache[index]
 
     def resolve(self, index: str, *candidates, default=None):
-        """Return the first candidate field that exists (case-insensitive), else default."""
+        """Return the first candidate field that exists (case-insensitive).
+        If a candidate ends in `.keyword` and that exact name is not in the mapping,
+        also try the base field name without the `.keyword` suffix (for fields that are
+        mapped directly as keyword rather than text+keyword)."""
         mapping = self.fields(index)
         all_fields = {k.lower(): k for k in mapping.keys()}
         for c in candidates:
             if not c:
                 continue
-            if c.lower() in all_fields:
-                return all_fields[c.lower()]
+            cl = c.lower()
+            if cl in all_fields:
+                return all_fields[cl]
+            # fallback: strip ".keyword" and try again
+            if cl.endswith(".keyword") and cl[:-8] in all_fields:
+                return all_fields[cl[:-8]]
         return default if default is not None else (candidates[0] if candidates else None)
 
     def pattern_for(self, prefix: str, default: str) -> str:

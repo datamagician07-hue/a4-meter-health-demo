@@ -595,4 +595,196 @@ def build(servers):
         first_bat_eff = first_bat_90d.get(s["msn"], s["first_bat"])
         s["first_bat_effective"] = first_bat_eff
         s["rul"] = _battery_rul(s["msn"], s["meta"], first_bat_eff)
-        s["timeline_band"] = s["install_rul"]["band
+        s["timeline_band"] = s["install_rul"]["band"]
+        s["xcounts"] = _extra_class_counts(s.get("_bucket") or {})
+        if ENRICHERS.get("tamper") and s["xcounts"].get("Tamper"):
+            s["why"].append(f"tamper ×{s['xcounts']['Tamper']}")
+        if ENRICHERS.get("comms") and s["xcounts"].get("Comms"):
+            s["why"].append(f"comms ×{s['xcounts']['Comms']}")
+
+    if DEMO_DATES:
+        rep.issue(f"Demo mode is active (DEMO_DATES=True): installation dates are deterministic placeholders "
+                  f"(hash of USN + model across 0–{DEMO_INSTALL_AGE_SPAN_YEARS} years). Set DEMO_DATES = False and "
+                  f"SAP_INSTALL_DATE_AVAILABLE = True once SAP is connected.")
+    elif ENRICHERS.get("battery_life") and not SAP_INSTALL_DATE_AVAILABLE:
+        rep.issue("Battery age is not estimated: no SAP install date is available.")
+
+    high = [s for s in scored if s["pts"] >= HIGH_RISK_SCORE]
+    medium = [s for s in scored if MEDIUM_RISK_SCORE <= s["pts"] < HIGH_RISK_SCORE]
+
+    def band(pts):
+        return "High" if pts >= HIGH_RISK_SCORE else ("Medium" if pts >= MEDIUM_RISK_SCORE else "Low")
+
+    rows = [[s["msn"], s["meta"].get("USN"), s["meta"].get("ContractAccount"), s["meta"].get("PremiseType"),
+             s["meta"].get("MaterialCode"), s["brand"] or "—", s["pts"], s["timeline_band"],
+             "; ".join(s["why"]), fmt_dt(s["first_bat_effective"], False) if s["first_bat_effective"] else "—"]
+            for s in scored[:LIST_LIMIT]]
+    rep.section("2. Replace before failure — highest health scores",
+                md_table(["Meter (MSN)", "Module (USN)", "Contract account", "Premise type", "Model", "Brand",
+                          "Score", "Timeline band", "Why", f"First battery alarm ({BATTERY_HISTORY_DAYS} d)"],
+                         rows, LIST_LIMIT, len(scored)))
+    rep.chart("Scored meters by risk band", "donut",
+              [("High", len(high)), ("Medium", len(medium)), ("Low", len(scored) - len(high) - len(medium))],
+              drill={"High": "high_risk", "Medium": "medium_risk"})
+
+    def drow(s):
+        m = s["meta"]
+        return [s["msn"], _s(m.get("USN")), _s(m.get("ContractAccount")), _s(m.get("PremiseType")),
+                _s(m.get("MaterialCode")), s["brand"] or "—", s["pts"], band(s["pts"]),
+                s["timeline_band"], s["timeline"], s["dates"].get("age_years"),
+                s["dates"].get("age_ratio"), s["dates"].get("basis"),
+                "Y" if s["install_rul"].get("warranty_active") else "N",
+                "; ".join(s["why"]),
+                fmt_dt(s["first_bat_effective"], False) if s["first_bat_effective"] else None,
+                s["alarms"], s["gap"] or None, _s(m.get("AccountClassDesc")), _s(m.get("MaeterStatus"))]
+
+    dcols = ["Meter (MSN)", "Module (USN)", "Contract account", "Premise type", "Model", "Brand", "Score", "Risk",
+             "Timeline band", "Score timeline", "Age (yr)", "Age ratio", "Basis", "Warranty active", "Why",
+             "First battery alarm", f"Alarms ({HEALTH_WINDOW_DAYS} d)", "Days without a read",
+             "Account class", "Meter status"]
+
+    rep.detail("high_risk", "High-risk meters", dcols, [drow(s) for s in high],
+               note=f"Health score {HIGH_RISK_SCORE} or more: replace before failure.")
+    rep.detail("medium_risk", "Medium-risk meters", dcols, [drow(s) for s in medium],
+               note=f"Health score {MEDIUM_RISK_SCORE} to {HIGH_RISK_SCORE - 1}: watch.")
+    rep.detail("scored", "Meters scored", dcols, [drow(s) for s in scored],
+               note="Every meter that received a health score in this run.")
+
+    fr = res.get("hardware failures") or {}
+    failed_n = int(val(agg(fr, "n"), 0) or 0)
+    frows, fdetail = [], []
+    for b in buckets(agg(fr, "m")):
+        m = _meta(b)
+        first = fmt_dt(parse_dt((b.get("first") or {}).get("value_as_string")), False)
+        last = fmt_dt(parse_dt((b.get("last") or {}).get("value_as_string")), False)
+        frows.append([b["key"], m.get("USN"), m.get("ContractAccount"), m.get("PremiseType"),
+                      m.get("MaterialCode"), first, last])
+        fdetail.append([str(b["key"]), _s(m.get("USN")), _s(m.get("ContractAccount")), _s(m.get("PremiseType")),
+                        _s(m.get("MaterialCode")), first, last, int(b["doc_count"]), _s(m.get("AccountClassDesc")),
+                        _s(m.get("MaeterStatus"))])
+    rep.section(f"3. Replace now — permanent hardware failure in the last {HEALTH_WINDOW_DAYS} days",
+                md_table(["Meter (MSN)", "Module (USN)", "Contract account", "Premise type", "Model",
+                          "First alarm", "Latest alarm"], frows, 20, failed_n))
+    rep.detail("failed", f"Hardware failures ({HEALTH_WINDOW_DAYS} d)",
+               ["Meter (MSN)", "Module (USN)", "Contract account", "Premise type", "Model", "First alarm",
+                "Latest alarm", f"Failure alarms ({HEALTH_WINDOW_DAYS} d)", "Account class", "Meter status"],
+               fdetail, total=failed_n)
+
+    mrows, mchart = [], []
+    for b in models:
+        k = str(b["key"])
+        alarmed = int(sub(b, "alarmed", 0) or 0)
+        failed = int(val(agg({"aggregations": b}, "failed", "m"), 0) or 0)
+        battery = int(val(agg({"aggregations": b}, "battery", "m"), 0) or 0)
+        base = installed.get(k) or 0
+        rate = (failed / base * 100) if base else None
+        mrows.append([k, fmt_num(base) if base else "—", fmt_num(alarmed), fmt_num(failed), fmt_num(battery),
+                      fmt_pct(rate, 2) if rate is not None else "—"])
+        if rate is not None:
+            mchart.append((k, round(rate, 2)))
+    mrows.sort(key=lambda r: -(num(str(r[5]).rstrip("%"), 0) or 0))
+    rep.section(f"4. Failure by meter model ({HEALTH_WINDOW_DAYS} days)",
+                md_table(["Model (material)", "Installed meters", "Alarmed meters", "Hardware failures", "Battery low",
+                          "Failure rate"], mrows))
+
+    all_with_dates = [s for s in scored if s["dates"].get("install_date")]
+    if all_with_dates:
+        band_rows = []
+        for _, label in TIMELINE_DAYS_BANDS:
+            group = [s for s in all_with_dates if s["timeline_band"] == label]
+            if not group:
+                continue
+            models_in = sorted({s["meta"].get("MaterialCode") or "?" for s in group})
+            band_rows.append([label, fmt_num(len(group)),
+                              ", ".join(models_in[:5]) + ("…" if len(models_in) > 5 else "")])
+        rep.section("5c. Replacement timeline — installation-date based (Logic A)",
+                    md_table(["Timeline band", "Meters", "Models"], band_rows)
+                    + f"\n\n_Estimated from each meter's installation date + expected life. "
+                      + ("DEMO MODE: dates are placeholders (hash of USN+model). " if DEMO_DATES else "Source: SAP install date. ")
+                      + "Warranty is a separate informational flag, not the replacement deadline._")
+        rep.chart("Meters by installation-date timeline band", "bar",
+                  [(label, len([s for s in all_with_dates if s["timeline_band"] == label]))
+                   for _, label in TIMELINE_DAYS_BANDS], y="Meters")
+
+    bat_meters = [s for s in scored if s["counts"].get("Battery low") and s["rul"]["days"] is not None]
+    if bat_meters:
+        fq = _procurement_forecast(bat_meters)
+        qrows = [[label, fmt_num(v["count"]), fmt_num(v["p10"]), fmt_num(v["p90"]), fmt_num(v["buffer"])]
+                 for label, v in fq.items()]
+        rep.section("5d. Quarterly procurement forecast (battery-alarm based)",
+                    md_table(["Quarter", "Expected replacements (P50)", "P10 (optimistic)", "P90 (conservative)",
+                              f"Recommended (+{int(PROCUREMENT_SAFETY_BUFFER*100)}% buffer)"], qrows))
+
+    demand_rows = _fleet_demand(installed, models)
+    if demand_rows:
+        rep.section("5e. Fleet replacement forecast — uniform distribution assumption",
+                    md_table(["Model", "Installed meters", "Expected life (yr)", "Annual demand", "Monthly", "Weekly"],
+                             demand_rows))
+
+    failed_ids = {str(b["key"]) for b in buckets(agg(fr, "m"))}
+
+    def _signal_row(s):
+        m, ll = s["meta"], _latlon(s["meta"].get("geoloc"))
+        d = s["dates"]
+        return [s["msn"], band(s["pts"]), s["pts"], s["timeline"], s["timeline_band"],
+                "Y" if s["msn"] in failed_ids else "N",
+                "Y" if s["counts"].get("Battery low") else "N",
+                _s(s.get("brand")), _s(m.get("MaterialCode")), _s(m.get("ContractAccount")),
+                _s(m.get("PremiseType")), _s(m.get("ConnectionObject")),
+                ll[0] if ll else None, ll[1] if ll else None,
+                d.get("age_years"), d.get("basis"), "; ".join(s["why"])]
+
+    sig_rows = [_signal_row(s) for s in scored]
+    rep.detail("signals", "Meter signals for Field Visit Prioritiser (A4 → A6 contract v1)",
+               SIGNAL_SCHEMA_V1, sig_rows,
+               note="Versioned handoff to Agent 6. A6 applies its own dispatch rules.")
+
+    if WRITE_SIGNALS_INDEX and sig_rows:
+        try:
+            _write_signals_index(es, sig_rows)
+            decision("signals index", f"wrote {len(sig_rows)} signal rows to {SIGNALS_INDEX}")
+        except Exception as e:
+            rep.issue(f"Could not write signals to {SIGNALS_INDEX}: {type(e).__name__}: {str(e)[:160]}")
+
+    bat = int(sub(ov.get("Battery low") or {}, "m", 0) or 0) if ov.get("Battery low") else 0
+    overdue_battery = sum(1 for s in bat_meters if s["rul"]["days"] is not None and s["rul"]["days"] <= 0)
+    overdue_install = sum(1 for s in all_with_dates if s["install_rul"]["days"] is not None and s["install_rul"]["days"] <= 0)
+    brows = [drow(s) for s in scored if s["counts"].get("Battery low")]
+    rep.detail("battery", f"Battery-low meters ({HEALTH_WINDOW_DAYS} d)", dcols, brows, total=bat)
+    rep.detail("overdue_install", "Meters overdue — installation date",
+               dcols, [drow(s) for s in all_with_dates if s["install_rul"]["days"] is not None and s["install_rul"]["days"] <= 0],
+               note="Installation date + expected life is already in the past (warranty not used as deadline).")
+
+    rep.kpi("high_risk", "High-risk meters", len(high), better="down")
+    rep.kpi("battery", f"Battery-low meters ({HEALTH_WINDOW_DAYS} d)", bat, better="down")
+    rep.kpi("medium_risk", "Medium-risk meters", len(medium), better="down")
+    rep.kpi("failed", f"Hardware failures ({HEALTH_WINDOW_DAYS} d)", failed_n, better="down")
+    rep.kpi("overdue_install", "Overdue meters (installation date)", overdue_install, better="down")
+    rep.kpi("overdue_battery", "Overdue battery replacements", overdue_battery, better="down")
+    rep.kpi("scored", "Meters scored", len(scored))
+
+    rep.facts.update({
+        "window_end": fmt_dt(latest, False), "window_days": HEALTH_WINDOW_DAYS,
+        "battery_history_days": BATTERY_HISTORY_DAYS, "demo_dates_active": DEMO_DATES,
+        "high_risk_meters": len(high), "medium_risk_meters": len(medium),
+        "hardware_failures": failed_n, "battery_low_meters": bat,
+        "overdue_install_date": overdue_install, "overdue_battery_replacements": overdue_battery,
+        "meters_scored": len(scored), "signals_emitted": len(sig_rows),
+        "signals_index_written": len(sig_rows) if WRITE_SIGNALS_INDEX else 0,
+    })
+    rep.subject = (f"Meter health (asset life) – {NOW.strftime('%d %b %Y')}: {fmt_num(len(high))} to replace soon, "
+                   f"{fmt_num(failed_n)} failed, {fmt_num(bat)} battery low"
+                   + (f", {fmt_num(overdue_install)} overdue (install date)" if overdue_install else "")
+                   + (f", {fmt_num(overdue_battery)} overdue (battery)" if overdue_battery else ""))
+    if rep.banner:
+        rep.subject = "[DATA STALE] " + rep.subject
+    rep.summary = [
+        f"{fmt_num(len(high))} meters score {HIGH_RISK_SCORE}+ and should be replaced before they fail.",
+        f"{fmt_num(failed_n)} meters reported permanent hardware failure in the last {HEALTH_WINDOW_DAYS} days.",
+        f"{fmt_num(bat)} meters raised a battery-low alarm; {fmt_num(overdue_install)} are overdue by installation date, "
+        f"{fmt_num(overdue_battery)} by battery alarm."
+    ]
+    return rep
+
+if __name__ == "__main__":
+    run_agent(build, ROLE)

@@ -17,6 +17,7 @@ identical to Logic A — the only difference is the timeline band's anchor.
 # ═══════════════════════════════ CONFIGURATION ═══════════════════════════════
 
 import hashlib
+import json
 
 AGENT_DIR = "A4_meter_health_without_data"
 AGENT_TITLE = "Meter Health & Replacement — Alarm-Event RUL"
@@ -77,10 +78,10 @@ LOCATION_BATCH = 500
 STALE_AFTER_HOURS = 48
 
 # ── Alarm-event anchor hierarchy (Logic B) ──
-BATTERY_HISTORY_DAYS = 90       # how far back to look for the first battery alarm
-USE_CONSUMPTION_FALLBACK = True # if no battery alarm, try consumption drop
-USE_FIRST_SEEN_FALLBACK = True  # if neither, try first-seen of any alarm
-CONSUMPTION_DROP_THRESHOLD = 40 # % drop vs baseline → treat as degradation signal
+BATTERY_HISTORY_DAYS = 90
+USE_CONSUMPTION_FALLBACK = True
+USE_FIRST_SEEN_FALLBACK = True
+CONSUMPTION_DROP_THRESHOLD = 40
 CONSUMPTION_DAYS_RECENT = 30
 CONSUMPTION_DAYS_BASELINE = 90
 
@@ -134,7 +135,7 @@ SIGNAL_SCHEMA_V1 = [
     "Brand", "Model", "Contract account", "Premise type", "Connection object",
     "Lat", "Lon", "Age (years)", "Age basis", "Why",
 ]
-WRITE_SIGNALS_INDEX = False
+WRITE_SIGNALS_INDEX = True
 SIGNALS_INDEX = "a4_meter_signals"
 SIGNALS_RUN_FIELD = "run_at"
 
@@ -152,12 +153,12 @@ FLOW = {
   "Fallback to consumption drop / first-seen proxy if no battery alarm",
   "Rank meters to replace before failure; forecast fleet demand: installed ÷ expected life",
   "Failure rate by meter model for batch replacement",
-  "Emit A4 → A6 signal table"
+  "Emit A4 → A6 signal table and write it to a4_meter_signals"
  ],
  "outputs": [
   "Weekly replacement list email",
   "Dashboard KPIs, charts and drill-down lists",
-  "A4 → A6 signal feed"
+  "A4 → A6 signal feed (Elastic index a4_meter_signals)"
  ]
 }
 
@@ -230,11 +231,6 @@ def _timeline_band(days):
     return TIMELINE_DAYS_BANDS[-1][1]
 
 def _battery_rul(msn, meta, first_bat, drop_pct=None):
-    """Anchor hierarchy:
-    1. Battery-low alarm → days since first battery alarm
-    2. Consumption drop → estimate fraction of life remaining
-    3. No anchor → None.
-    Returns {days, date, basis, model, p10_days, p90_days}."""
     model = str(meta.get("MaterialCode") or "")
     life_days = MODEL_WARNING_TO_REPLACEMENT_DAYS.get(model, DEFAULT_WARNING_TO_REPLACEMENT_DAYS)
 
@@ -249,7 +245,6 @@ def _battery_rul(msn, meta, first_bat, drop_pct=None):
         }
 
     if USE_CONSUMPTION_FALLBACK and drop_pct is not None and drop_pct >= CONSUMPTION_DROP_THRESHOLD:
-        # Scale remaining life by consumption drop (weak signal — half-life estimate)
         remaining_fraction = max(0.05, 1.0 - (drop_pct / 100.0))
         days_to = int(life_days * remaining_fraction)
         return {
@@ -305,6 +300,41 @@ def _extra_class_counts(bucket):
 def merge_meters(top, extra):
     seen = {str(b["key"]) for b in top}
     return top + [b for b in extra if str(b["key"]) not in seen]
+
+def _write_signals_index(es, sig_rows):
+    """Write A4 signal rows (SIGNAL_SCHEMA_V1 order) to SIGNALS_INDEX.
+    Uses _id = MSN so re-runs overwrite cleanly."""
+    schema = SIGNAL_SCHEMA_V1
+    idx_map = {
+        "Meter (MSN)": "msn", "Risk": "risk", "Score": "score",
+        "Timeline (weeks)": "timeline", "Timeline band": "timeline_band",
+        "Failed": "failed", "Battery low": "battery_low",
+        "Brand": "brand", "Model": "model", "Contract account": "contract_account",
+        "Premise type": "premise_type", "Connection object": "connection_object",
+        "Lat": "lat", "Lon": "lon", "Age (years)": "age_years",
+        "Age basis": "age_basis", "Why": "why",
+    }
+    run_at = NOW.isoformat()
+    lines = []
+    for row in sig_rows:
+        doc = {}
+        for i, col in enumerate(schema):
+            key = idx_map.get(col, col.lower().replace(" ", "_"))
+            if i < len(row):
+                doc[key] = row[i]
+        doc["run_at"] = run_at
+        lines.append(json.dumps({"index": {"_index": SIGNALS_INDEX, "_id": str(doc.get("msn"))}}))
+        lines.append(json.dumps(doc))
+    es.put_index(SIGNALS_INDEX, {
+        "mappings": {"properties": {
+            "msn": {"type": "keyword"}, "risk": {"type": "keyword"}, "score": {"type": "integer"},
+            "timeline": {"type": "keyword"}, "timeline_band": {"type": "keyword"},
+            "failed": {"type": "keyword"}, "battery_low": {"type": "keyword"},
+            "brand": {"type": "keyword"}, "model": {"type": "keyword"},
+            "run_at": {"type": "date"},
+        }}
+    })
+    es.bulk("\n".join(lines) + "\n")
 
 def build(servers):
     rep = Report(AGENT_TITLE)
@@ -387,7 +417,6 @@ def build(servers):
     res = run_parallel({"health overview": q_overview, "meter scores": q_meters, "battery-low meters": q_battery,
                         "hardware failures": q_failed, "model view": q_models}, rep)
 
-    # Battery top-up
     mb = buckets(agg(res.get("meter scores") or {}, "m"))
     bat_res = res.get("battery-low meters") or {}
     bat_ids = [str(b["key"]) for b in buckets(agg(bat_res, "m"))]
@@ -416,7 +445,6 @@ def build(servers):
                                          .get("_source") or {}).get("consecutive_gap_days") or 0)
                     for b in buckets(agg(g, "m"))}
 
-    # Installed base
     models = buckets(agg(res.get("model view") or {}, "model"))
     installed = {}
     if models:
@@ -430,7 +458,6 @@ def build(servers):
         if d is not None:
             installed = {str(b["key"]): int(sub(b, "m", 0) or 0) for b in buckets(agg(d, "model"))}
 
-    # 90-day first battery alarm
     first_bat_90d = {}
     if ids:
         for i in range(0, len(ids), 500):
@@ -447,7 +474,6 @@ def build(servers):
                 if dt:
                     first_bat_90d[str(b["key"])] = dt
 
-    # Fleet health
     ov = {b["key"]: b for b in buckets(agg(res.get("health overview") or {}, "cls"))}
     orows, chart = [], []
     for cls in ALARM_PHRASES:
@@ -462,7 +488,6 @@ def build(servers):
     rep.chart(f"Meters with each health alarm ({HEALTH_WINDOW_DAYS} d)", "bar", chart, y="Meters",
               drill={"Hardware failure": "failed"})
 
-    # Score meters
     scored = []
     for b in mb:
         counts = {c: int(x["doc_count"]) for c, x in ((x["key"], x) for x in buckets(b.get("cls")))}
@@ -478,7 +503,6 @@ def build(servers):
                        "_bucket": b})
     scored.sort(key=lambda s: -s["pts"])
 
-    # Enrich (Logic B)
     for s in scored:
         s["brand"] = _brand_from_usn(s["meta"].get("USN")) if ENRICHERS.get("brand_from_usn") else None
         s["timeline"] = _timeline(s["pts"])
@@ -528,7 +552,6 @@ def build(servers):
     rep.detail("scored", "Meters scored", dcols, [drow(s) for s in scored],
                note="Every meter that received a health score in this run.")
 
-    # Failed meters
     fr = res.get("hardware failures") or {}
     failed_n = int(val(agg(fr, "n"), 0) or 0)
     frows, fdetail = [], []
@@ -549,7 +572,6 @@ def build(servers):
                 "Latest alarm", f"Failure alarms ({HEALTH_WINDOW_DAYS} d)", "Account class", "Meter status"],
                fdetail, total=failed_n)
 
-    # Model view
     mrows = []
     for b in models:
         k = str(b["key"])
@@ -565,7 +587,6 @@ def build(servers):
                 md_table(["Model (material)", "Installed meters", "Alarmed meters", "Hardware failures", "Battery low",
                           "Failure rate"], mrows))
 
-    # 5c — Alarm-event timeline
     all_with_rul = [s for s in scored if s["rul"].get("days") is not None]
     if all_with_rul:
         band_rows = []
@@ -584,7 +605,6 @@ def build(servers):
                   [(label, len([s for s in all_with_rul if s["timeline_band"] == label]))
                    for _, label in TIMELINE_DAYS_BANDS], y="Meters")
 
-    # 5d — Quarterly procurement
     bat_meters = [s for s in scored if s["counts"].get("Battery low") and s["rul"]["days"] is not None]
     if bat_meters:
         fq = _procurement_forecast(bat_meters)
@@ -594,14 +614,12 @@ def build(servers):
                     md_table(["Quarter", "Expected replacements (P50)", "P10 (optimistic)", "P90 (conservative)",
                               f"Recommended (+{int(PROCUREMENT_SAFETY_BUFFER*100)}% buffer)"], qrows))
 
-    # 5e — Fleet demand
     demand_rows = _fleet_demand(installed, models)
     if demand_rows:
         rep.section("5e. Fleet replacement forecast — uniform distribution assumption",
                     md_table(["Model", "Installed meters", "Expected life (yr)", "Annual demand", "Monthly", "Weekly"],
                              demand_rows))
 
-    # Signals
     failed_ids = {str(b["key"]) for b in buckets(agg(fr, "m"))}
     def _signal_row(s):
         m, ll = s["meta"], _latlon(s["meta"].get("geoloc"))
@@ -617,7 +635,13 @@ def build(servers):
                SIGNAL_SCHEMA_V1, sig_rows,
                note="Versioned handoff to Agent 6. A6 applies its own dispatch rules.")
 
-    # KPIs + summary
+    if WRITE_SIGNALS_INDEX and sig_rows:
+        try:
+            _write_signals_index(es, sig_rows)
+            decision("signals index", f"wrote {len(sig_rows)} signal rows to {SIGNALS_INDEX}")
+        except Exception as e:
+            rep.issue(f"Could not write signals to {SIGNALS_INDEX}: {type(e).__name__}: {str(e)[:160]}")
+
     bat = int(sub(ov.get("Battery low") or {}, "m", 0) or 0) if ov.get("Battery low") else 0
     overdue_battery = sum(1 for s in bat_meters if s["rul"]["days"] is not None and s["rul"]["days"] <= 0)
     brows = [drow(s) for s in scored if s["counts"].get("Battery low")]
@@ -633,6 +657,8 @@ def build(servers):
         "high_risk_meters": len(high), "medium_risk_meters": len(medium),
         "hardware_failures": failed_n, "battery_low_meters": bat,
         "overdue_battery_replacements": overdue_battery, "meters_scored": len(scored),
+        "signals_emitted": len(sig_rows),
+        "signals_index_written": len(sig_rows) if WRITE_SIGNALS_INDEX else 0,
     })
     rep.subject = (f"Meter health (alarm-event RUL) – {NOW.strftime('%d %b %Y')}: "
                    f"{fmt_num(len(high))} to replace soon, {fmt_num(failed_n)} failed, {fmt_num(bat)} battery low"

@@ -8,7 +8,7 @@ import pandas as pd
 ES_URL = os.environ.get("ES_URL", "")
 API_KEY = os.environ.get("API_KEY", "")
 
-st.set_page_config(page_title="A4 · Meter Health & Replacement — Demo", layout="wide")
+st.set_page_config(page_title="A4/A6 · Meter Health & Field Visits — Demo", layout="wide")
 
 if not ES_URL or not API_KEY:
     st.error("Missing ES_URL or API_KEY environment variables. Add them in Render → Environment.")
@@ -23,8 +23,8 @@ AGENT_FILES = {
 choice = st.sidebar.radio("Agent logic", list(AGENT_FILES.keys()))
 AGENT_FILE = AGENT_FILES[choice]
 
-st.title(f"A4 · Meter Health & Replacement — {choice}")
-st.caption("Demo mode — India reference dummy data · real A4 logic executed via core_stub")
+st.title(f"A4/A6 · {choice}")
+st.caption("Demo mode — India reference dummy data · real logic executed via core_stub")
 
 # ── Import core_stub and expose helpers as globals ──
 import core_stub
@@ -32,13 +32,13 @@ for name in dir(core_stub):
     if not name.startswith("_"):
         setattr(sys.modules[__name__], name, getattr(core_stub, name))
 
-# ── Load the chosen A4 module ──
-spec = importlib.util.spec_from_file_location("a4", os.path.join(os.path.dirname(__file__), AGENT_FILE))
-a4 = importlib.util.module_from_spec(spec)
+# ── Load the chosen agent module ──
+spec = importlib.util.spec_from_file_location("agent", os.path.join(os.path.dirname(__file__), AGENT_FILE))
+agent_mod = importlib.util.module_from_spec(spec)
 for name in dir(core_stub):
     if not name.startswith("_"):
-        setattr(a4, name, getattr(core_stub, name))
-spec.loader.exec_module(a4)
+        setattr(agent_mod, name, getattr(core_stub, name))
+spec.loader.exec_module(agent_mod)
 
 # ── Build servers list and call build() ──
 server = core_stub.ElasticCloudServer(name="Elastic Search - HES", url=ES_URL, api_key=API_KEY)
@@ -46,7 +46,7 @@ servers = [server]
 
 with st.spinner(f"Running {AGENT_FILE} build(servers)…"):
     try:
-        report = a4.build(servers)
+        report = agent_mod.build(servers)
     except Exception as e:
         st.error(f"build() failed: {type(e).__name__}: {e}")
         st.exception(e)
@@ -60,24 +60,39 @@ st.success(f"build() completed — rendering the Report for {choice}.")
 
 def kpi_color(label: str) -> str:
     l = label.lower()
+    # Highest priority → red
     if any(w in l for w in ("overdue", "hardware failure", "hardware failures", "failed")):
-        return "#C62828"     # Red — highest priority
-    if "high-risk" in l or "high risk" in l:
-        return "#E65100"     # Orange — high priority
-    if "battery-low" in l or "battery low" in l:
-        return "#E65100"     # Orange — high priority
+        return "#C62828"
+    # "no visit" is a good/safe metric — check BEFORE generic "visit"
+    if "no visit" in l:
+        return "#2E7D32"
+    # High priority → orange
+    if "high-risk" in l or "high risk" in l or "battery-low" in l or "battery low" in l:
+        return "#E65100"
+    if "burst" in l or "overflow" in l:
+        return "#E65100"
+    # Medium / watch → yellow
     if "medium-risk" in l or "medium risk" in l:
-        return "#F9A825"     # Yellow — medium priority
+        return "#F9A825"
+    if "needing a visit" in l:
+        return "#F9A825"
+    # Informational / coverage → green
     if "scored" in l:
-        return "#2E7D32"     # Green — informational / coverage
+        return "#2E7D32"
+    if "alarmed" in l:
+        return "#37474F"
     return "#37474F"
 
-def kpi_card(label, value):
+
+def kpi_card(label, value, unit=None):
     color = kpi_color(label)
     try:
-        val = f"{int(value):,}" if isinstance(value, (int, float)) else str(value)
-        if unit:
-            val = f"{val}{unit}"
+        if isinstance(value, (int, float)):
+            val = f"{int(value):,}" if float(value).is_integer() else f"{value:,.1f}"
+            if unit:
+                val = f"{val}{unit}"
+        else:
+            val = str(value)
     except (ValueError, TypeError):
         val = str(value)
     return f"""
@@ -145,7 +160,7 @@ if report.summary:
         st.markdown(f"- {s}")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# KPI cards — reorder (High-risk → Battery-low → …) + view list + CSV
+# KPI cards — reorder + view list + CSV
 # ═══════════════════════════════════════════════════════════════════════════
 
 def _reorder_kpis(kpis):
@@ -176,7 +191,7 @@ if report.kpis:
     cols = st.columns(n)
     for i, k in enumerate(ordered):
         with cols[i % n]:
-            st.markdown(kpi_card(k["label"], k["value"]), unsafe_allow_html=True)
+            st.markdown(kpi_card(k["label"], k["value"], k.get("unit")), unsafe_allow_html=True)
             cols_data, rows_data, src_key = kpi_detail_rows(report, k.get("key", ""), k.get("label", ""))
             if rows_data:
                 with st.expander(f"View list ({len(rows_data)})", expanded=False):
@@ -186,7 +201,7 @@ if report.kpis:
                     st.download_button(
                         label="Download CSV",
                         data=csv,
-                        file_name=f"A4_{src_key or k.get('key','kpi')}.csv",
+                        file_name=f"{src_key or k.get('key','kpi')}.csv",
                         mime="text/csv",
                         key=f"dl_{k.get('key','kpi')}",
                     )

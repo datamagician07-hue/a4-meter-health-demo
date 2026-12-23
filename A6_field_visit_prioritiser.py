@@ -433,7 +433,7 @@ def build(servers):
     rep.kpi("alarmed", f"Meters alarmed ({EPISODE_WINDOW_DAYS} d)", alarmed)
     visit_pct = round(len(visits) / alarmed * 100, 1) if alarmed else None
     rep.kpi("visit_rate", "Alarmed meters needing a visit", visit_pct, unit="%", better="down")
-    rep.facts.update({"day": fmt_dt(latest, False), "visits": len(visits), "critical_visits": len(crit),
+    rep.facts.update({"day": fmt_dt(latest, False), "visits_share_of_alarmed_pct": visit_pct, "critical_visits": len(crit),
                       "meters_below_visit_score": suppressed_n, "self_cleared_episodes": self_cleared,
                       "meters_alarmed_30d": alarmed, "zones": len(by_zone),
                       "a4_signals_loaded": len(a4_signals),

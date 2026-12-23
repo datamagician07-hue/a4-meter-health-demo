@@ -146,12 +146,27 @@ def _load_a4_signals(es, msns: list) -> dict:
     for i in range(0, len(msns), 500):
         part = [str(m) for m in msns[i:i + 500]]
         r = es.try_search(SIGNALS_INDEX, {
-            "size": 0, "query": {"bool": {"filter": [{"terms": {"msn.keyword": part}}]}},
-            "aggs": {"m": {"terms": {"field": "msn.keyword", "size": len(part)},
-                           "aggs": {"top": {"top_hits": {"size": 1, "sort": [{"run_at": "desc"}],
-                                                          "_source": ["msn", "risk", "score", "timeline",
-                                                                      "timeline_band", "failed", "battery_low",
-                                                                      "brand", "model", "run_at"]}}}}}}})
+            "size": 0,
+            "query": {"bool": {"filter": [{"terms": {"msn.keyword": part}}]}},
+            "aggs": {
+                "m": {
+                    "terms": {"field": "msn.keyword", "size": len(part)},
+                    "aggs": {
+                        "top": {
+                            "top_hits": {
+                                "size": 1,
+                                "sort": [{"run_at": "desc"}],
+                                "_source": [
+                                    "msn", "risk", "score", "timeline",
+                                    "timeline_band", "failed", "battery_low",
+                                    "brand", "model", "run_at"
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        })
         if r is None:
             break
         for b in buckets(agg(r, "m")):

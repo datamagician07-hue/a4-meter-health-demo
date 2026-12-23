@@ -76,6 +76,8 @@ def kpi_card(label, value):
     color = kpi_color(label)
     try:
         val = f"{int(value):,}" if isinstance(value, (int, float)) else str(value)
+        if unit:
+            val = f"{val}{unit}"
     except (ValueError, TypeError):
         val = str(value)
     return f"""

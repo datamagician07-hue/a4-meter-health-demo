@@ -325,18 +325,22 @@ def _enrich_dates(msn: str, meta: dict, sap_es) -> dict:
 
 
 def _install_based_rul(dates: dict) -> dict:
-    """Days-to-replacement from installation date and expected life (or warranty, whichever sooner).
-    Returns {"days", "date", "band", "basis", "effective_end_source"}."""
+    """Days-to-replacement from installation date + expected life.
+    Warranty is a separate informational flag — NOT a replacement deadline."""
     install = dates["install_date"]
     life_years = dates["life_years"]
     expected_life_end = install + timedelta(days=life_years * 365.25)
     warranty_end = dates["warranty_end"]
-    effective_end = min(expected_life_end, warranty_end)
-    days_to = (effective_end - NOW).days
+    days_to = (expected_life_end - NOW).days
     band = _timeline_band(days_to)
-    return {"days": int(days_to), "date": effective_end.date(), "band": band,
-            "basis": dates["basis"],
-            "effective_end_source": "warranty" if warranty_end < expected_life_end else "life"}
+    return {
+        "days": int(days_to),
+        "date": expected_life_end.date(),
+        "band": band,
+        "basis": dates["basis"],
+        "effective_end_source": "life",          # warranty no longer drives the deadline
+        "warranty_active": warranty_end > NOW,   # informational only
+    }
 
 
 def _enrich_battery_life(sap_es, msn: str, meta: dict) -> dict:

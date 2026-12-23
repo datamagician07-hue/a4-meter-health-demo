@@ -14,6 +14,7 @@ A4 → A6 signal contract (SIGNAL_SCHEMA_V1) emitted via rep.detail("signals").
 # ═══════════════════════════════ CONFIGURATION ═══════════════════════════════
 
 import hashlib
+import json
 
 # ── Identity ──
 AGENT_DIR = "A4_meter_health_with_data"
@@ -159,7 +160,7 @@ SIGNAL_SCHEMA_V1 = [
     "Brand", "Model", "Contract account", "Premise type", "Connection object",
     "Lat", "Lon", "Age (years)", "Age basis", "Why",
 ]
-WRITE_SIGNALS_INDEX = False
+WRITE_SIGNALS_INDEX = True
 SIGNALS_INDEX = "a4_meter_signals"
 SIGNALS_RUN_FIELD = "run_at"
 
@@ -372,6 +373,44 @@ def merge_meters(top, extra):
     seen = {str(b["key"]) for b in top}
     return top + [b for b in extra if str(b["key"]) not in seen]
 
+def _write_signals_index(es, sig_rows):
+    """Write A4 signal rows (SIGNAL_SCHEMA_V1 order) to SIGNALS_INDEX.
+
+    Maps the display column labels in SIGNAL_SCHEMA_V1 to lowercase field names
+    that A6's _load_a4_signals reads. Uses _id = MSN so re-runs overwrite cleanly."""
+    schema = SIGNAL_SCHEMA_V1
+    idx_map = {
+        "Meter (MSN)": "msn", "Risk": "risk", "Score": "score",
+        "Timeline (weeks)": "timeline", "Timeline band": "timeline_band",
+        "Failed": "failed", "Battery low": "battery_low",
+        "Brand": "brand", "Model": "model", "Contract account": "contract_account",
+        "Premise type": "premise_type", "Connection object": "connection_object",
+        "Lat": "lat", "Lon": "lon", "Age (years)": "age_years",
+        "Age basis": "age_basis", "Why": "why",
+    }
+    run_at = NOW.isoformat()
+    lines = []
+    for row in sig_rows:
+        doc = {}
+        for i, col in enumerate(schema):
+            key = idx_map.get(col, col.lower().replace(" ", "_"))
+            if i < len(row):
+                doc[key] = row[i]
+        doc["run_at"] = run_at
+        lines.append(json.dumps({"index": {"_index": SIGNALS_INDEX, "_id": str(doc.get("msn"))}}))
+        lines.append(json.dumps(doc))
+    # ensure index exists with the right mapping
+    es.put_index(SIGNALS_INDEX, {
+        "mappings": {"properties": {
+            "msn": {"type": "keyword"}, "risk": {"type": "keyword"}, "score": {"type": "integer"},
+            "timeline": {"type": "keyword"}, "timeline_band": {"type": "keyword"},
+            "failed": {"type": "keyword"}, "battery_low": {"type": "keyword"},
+            "brand": {"type": "keyword"}, "model": {"type": "keyword"},
+            "run_at": {"type": "date"},
+        }}
+    })
+    es.bulk("\n".join(lines) + "\n")
+  
 def build(servers):
     rep = Report(AGENT_TITLE)
 

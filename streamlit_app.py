@@ -4,39 +4,46 @@ import importlib.util
 import streamlit as st
 import pandas as pd
 
-# ── Read connection from Render environment ──
+# ── Connection from Render environment ──
 ES_URL = os.environ.get("ES_URL", "")
 API_KEY = os.environ.get("API_KEY", "")
 
-st.set_page_config(page_title="A4 · Meter Health & Replacement — Real build() on Render", layout="wide")
-st.title("A4 · Meter Health & Replacement — Real build() on Render")
-st.caption("Demo mode — India reference dummy data · real A4 logic executed via core_stub")
+st.set_page_config(page_title="A4 · Meter Health & Replacement — Demo", layout="wide")
 
 if not ES_URL or not API_KEY:
     st.error("Missing ES_URL or API_KEY environment variables. Add them in Render → Environment.")
     st.stop()
 
-# ── Import core_stub and expose helpers to the A4 module ──
+# ── Sidebar: which logic to run ──
+AGENT_FILES = {
+    "Logic A — With Dates (Asset Life)": "A4_meter_health_with_data.py",
+    "Logic B — Alarm-Event RUL (No Dates)": "A4_meter_health_without_data.py",
+}
+choice = st.sidebar.radio("Agent logic", list(AGENT_FILES.keys()))
+AGENT_FILE = AGENT_FILES[choice]
+
+st.title(f"A4 · Meter Health & Replacement — {choice}")
+st.caption("Demo mode — India reference dummy data · real A4 logic executed via core_stub")
+
+# ── Import core_stub and expose helpers as globals ──
 import core_stub
 for name in dir(core_stub):
     if not name.startswith("_"):
         setattr(sys.modules[__name__], name, getattr(core_stub, name))
 
-spec = importlib.util.spec_from_file_location(
-    "a4", os.path.join(os.path.dirname(__file__), "A4_meter_health_replacement.py")
-)
+# ── Load the chosen A4 module ──
+spec = importlib.util.spec_from_file_location("a4", os.path.join(os.path.dirname(__file__), AGENT_FILE))
 a4 = importlib.util.module_from_spec(spec)
 for name in dir(core_stub):
     if not name.startswith("_"):
         setattr(a4, name, getattr(core_stub, name))
 spec.loader.exec_module(a4)
 
-# ── Build the servers list ──
+# ── Build servers list and call build() ──
 server = core_stub.ElasticCloudServer(name="Elastic Search - HES", url=ES_URL, api_key=API_KEY)
 servers = [server]
 
-# ── Call the real build(servers) ──
-with st.spinner("Running the real A4 build(servers)…"):
+with st.spinner(f"Running {AGENT_FILE} build(servers)…"):
     try:
         report = a4.build(servers)
     except Exception as e:
@@ -44,34 +51,27 @@ with st.spinner("Running the real A4 build(servers)…"):
         st.exception(e)
         st.stop()
 
-st.success("build() completed — rendering the Report below.")
+st.success(f"build() completed — rendering the Report for {choice}.")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# COLOR CODING HIERARCHY
-#   Red    = Highest priority (Overdue, Failed)
-#   Orange = High priority    (High-risk, Battery-low)
-#   Yellow = Medium priority  (Medium-risk)
-#   Green  = Low / Safe       (Low-risk, meters scored)
+# COLOR HIERARCHY: red > orange > yellow > green
 # ═══════════════════════════════════════════════════════════════════════════
 
 def kpi_color(label: str) -> str:
     l = label.lower()
-    # Highest priority → Red
     if any(w in l for w in ("overdue", "hardware failure", "hardware failures", "failed")):
-        return "#C62828"
-    # High priority → Orange
-    if "high-risk" in l or "high risk" in l or "battery-low" in l or "battery low" in l:
-        return "#E65100"
-    # Medium priority → Yellow/Amber
+        return "#C62828"     # Red — highest priority
+    if "high-risk" in l or "high risk" in l:
+        return "#E65100"     # Orange — high priority
+    if "battery-low" in l or "battery low" in l:
+        return "#E65100"     # Orange — high priority
     if "medium-risk" in l or "medium risk" in l:
-        return "#F9A825"
-    # Informational / coverage → Green
+        return "#F9A825"     # Yellow — medium priority
     if "scored" in l:
-        return "#2E7D32"
+        return "#2E7D32"     # Green — informational / coverage
     return "#37474F"
 
-
-def kpi_card(label: str, value) -> str:
+def kpi_card(label, value):
     color = kpi_color(label)
     try:
         val = f"{int(value):,}" if isinstance(value, (int, float)) else str(value)
@@ -86,11 +86,10 @@ def kpi_card(label: str, value) -> str:
     </div>
     """
 
+# ═══════════════════════════════════════════════════════════════════════════
+# KPI → drill-down mapping (for the "View list" expander + CSV)
+# ═══════════════════════════════════════════════════════════════════════════
 
-# ═══════════════════════════════════════════════════════════════════════════
-# KPI → DRILL-DOWN MAPPING
-# Maps each KPI key/label to the report.details key(s) that hold its rows.
-# ═══════════════════════════════════════════════════════════════════════════
 KPI_DETAIL_MAP = {
     "high_risk": ["high_risk", "scored"],
     "high-risk": ["high_risk", "scored"],
@@ -108,17 +107,13 @@ KPI_DETAIL_MAP = {
     "meters scored": ["scored"],
 }
 
-
-def _find_detail(rep, key: str):
-    """Find the report.details entry whose key matches."""
+def _find_detail(rep, key):
     for d in rep.details:
         if d["key"] == key:
             return d
     return None
 
-
-def kpi_detail_rows(rep, kpi_key: str, kpi_label: str):
-    """Return (columns, rows, source_key) for a KPI's view-list / CSV."""
+def kpi_detail_rows(rep, kpi_key, kpi_label):
     lbl = f"{kpi_key} {kpi_label}".lower()
     candidates = []
     for pattern, keys in KPI_DETAIL_MAP.items():
@@ -131,25 +126,10 @@ def kpi_detail_rows(rep, kpi_key: str, kpi_label: str):
             return det["columns"], det["rows"], k
     return [], [], None
 
-
-def badge(v: str) -> str:
-    t = str(v).lower().strip()
-    if t in ("high", "y") or "overdue" in t:
-        bg, fg = "#FFEBEE", "#C62828"
-    elif t in ("medium", "0–30 days", "30–90 days"):
-        bg, fg = "#FFF3E0", "#E65100"
-    elif t in ("low",):
-        bg, fg = "#E8F5E9", "#2E7D32"
-    elif "> 1 year" in t or "180–365" in t or "90–180" in t:
-        bg, fg = "#FFFDE7", "#F57F17"
-    else:
-        bg, fg = "#ECEFF1", "#37474F"
-    return f'<span style="background:{bg}; color:{fg}; padding:2px 8px; border-radius:10px; font-size:0.78rem; font-weight:600;">{v}</span>'
-
-
 # ═══════════════════════════════════════════════════════════════════════════
-# RENDER: BANNER / SUBJECT / SUMMARY
+# RENDER: banner, subject, summary
 # ═══════════════════════════════════════════════════════════════════════════
+
 for b in report.banner:
     st.warning(b)
 
@@ -162,17 +142,16 @@ if report.summary:
         st.markdown(f"- {s}")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# KPI CARDS with reorder + view list + CSV download
-# Reorder: High-risk → Battery-low → Medium-risk → Hardware failures → Overdue (install) → Overdue (battery) → Meters scored
+# KPI cards — reorder (High-risk → Battery-low → …) + view list + CSV
 # ═══════════════════════════════════════════════════════════════════════════
+
 def _reorder_kpis(kpis):
-    """Put High-risk and Battery-low first, then the rest."""
     def rank(k):
         key = (k.get("key") or "").lower()
         lbl = (k.get("label") or "").lower()
         if "high" in key or "high-risk" in lbl:
             return 0
-        if "battery" in key and "overdue" not in key and "battery" in lbl and "overdue" not in lbl:
+        if "battery" in key and "overdue" not in key:
             return 1
         if "medium" in key or "medium" in lbl:
             return 2
@@ -187,15 +166,14 @@ def _reorder_kpis(kpis):
         return 7
     return sorted(kpis, key=rank)
 
-
 if report.kpis:
     st.subheader("KPI cards")
     ordered = _reorder_kpis(report.kpis)
-    cols = st.columns(min(len(ordered), 7))
+    n = min(len(ordered), 7)
+    cols = st.columns(n)
     for i, k in enumerate(ordered):
-        with cols[i % 7]:
+        with cols[i % n]:
             st.markdown(kpi_card(k["label"], k["value"]), unsafe_allow_html=True)
-
             cols_data, rows_data, src_key = kpi_detail_rows(report, k.get("key", ""), k.get("label", ""))
             if rows_data:
                 with st.expander(f"View list ({len(rows_data)})", expanded=False):
@@ -244,7 +222,7 @@ if report.charts:
         except Exception as e:
             st.warning(f"Chart could not render: {e}")
 
-# ── Detail tables with colored risk badges ──
+# ── Detail tables with colored risk/timeline cells ──
 if report.details:
     st.divider()
     st.subheader("Drill-downs")

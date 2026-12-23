@@ -142,15 +142,17 @@ def _load_a4_signals(es, msns: list) -> dict:
     — the enricher degrades to a no-op."""
     if not SIGNALS_ENABLED or not msns:
         return {}
+    # resolve the MSN field: mapping may have `msn` (keyword) or `msn.keyword` (text+keyword)
+    f_msn_sig = es.resolve(SIGNALS_INDEX, "msn", "msn.keyword", default="msn")
     out = {}
     for i in range(0, len(msns), 500):
         part = [str(m) for m in msns[i:i + 500]]
         r = es.try_search(SIGNALS_INDEX, {
             "size": 0,
-            "query": {"bool": {"filter": [{"terms": {"msn.keyword": part}}]}},
+            "query": {"bool": {"filter": [{"terms": {f_msn_sig: part}}]}},
             "aggs": {
                 "m": {
-                    "terms": {"field": "msn.keyword", "size": len(part)},
+                    "terms": {"field": f_msn_sig, "size": len(part)},
                     "aggs": {
                         "top": {
                             "top_hits": {

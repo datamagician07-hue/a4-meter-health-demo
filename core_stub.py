@@ -1,9 +1,5 @@
 """
 core_stub.py — Minimal runtime shim for running the real A4/A6 build(servers) outside the Control Tower.
-
-Implements every helper the A4/A6 source calls, so the agent files can run unchanged on Render against
-Elastic Cloud Serverless. Not the production core (that is dev/src/core.py in the tower repo) —
-only the subset needed for QA.
 """
 import os
 import json
@@ -14,31 +10,24 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import urllib.request
 import urllib.error
 
-# ── Time ──
 TZ = timezone(timedelta(hours=4))
 TZ_OFFSET = "+04:00"
 NOW = datetime.now(timezone.utc)
 
-# ── Stats / suppression ──
 STATS = {"suppressed_rows": 0}
 _SUPPRESSED: set = set()
 
 def suppressed(v) -> bool:
     return str(v) in _SUPPRESSED
 
-# ── Exceptions ──
 class MCPError(RuntimeError):
     pass
 
-# ── Progress (no-op in the stub) ──
 def stage(name):            pass
 def decision(label, detail): pass
 def funnel(label, count, note, unit): pass
 
-
-# ── Elastic client ──
 class Elastic:
-    """Wraps an ElasticCloudServer. All traffic goes through HTTP to Elastic Cloud."""
     def __init__(self, server):
         self.server = server
         self._fields_cache = {}
@@ -63,9 +52,6 @@ class Elastic:
         return self._fields_cache[index]
 
     def resolve(self, index: str, *candidates, default=None):
-        """Return the first candidate field that exists (case-insensitive).
-        If a candidate ends in `.keyword` and that exact name is not in the mapping,
-        also try the base field name without the `.keyword` suffix."""
         mapping = self.fields(index)
         all_fields = {k.lower(): k for k in mapping.keys()}
         for c in candidates:
@@ -84,18 +70,13 @@ class Elastic:
     def datasets(self):
         return []
 
-    # ── Write support (for A4 → a4_meter_signals and future indices) ──
     def put_index(self, index: str, body: dict) -> dict:
-        """Create an index with the given body (idempotent — ignores already-exists)."""
         return self.server.http_put_index(index, body)
 
     def bulk(self, ndjson: str) -> dict:
-        """Send NDJSON lines to Elasticsearch _bulk."""
         return self.server.http_bulk(ndjson)
 
-
 class ElasticCloudServer:
-    """Minimal server object: name + HTTP client to Elastic Cloud."""
     def __init__(self, name: str, url: str, api_key: str):
         self.name = name
         self.url = url.rstrip("/")
@@ -120,7 +101,6 @@ class ElasticCloudServer:
             raise MCPError(f"Elasticsearch request failed: {e}")
 
     def http_mapping(self, index: str) -> dict:
-        """Return a flat {field_name: type} map for the given index pattern."""
         url = f"{self.url}/{index}/_mapping"
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
@@ -137,7 +117,6 @@ class ElasticCloudServer:
         return out
 
     def http_put_index(self, index: str, body: dict) -> dict:
-        """PUT /{index} to create it with the given body. Already-exists is ignored."""
         url = f"{self.url}/{index}"
         data = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=self._headers(), method="PUT")
@@ -146,7 +125,6 @@ class ElasticCloudServer:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="replace")
-            # 400 resource_already_exists_exception is fine — index already created
             if "resource_already_exists_exception" in err_body:
                 return {"acknowledged": True, "already_exists": True}
             raise MCPError(f"Elasticsearch put index error {e.code}: {err_body[:300]}")
@@ -154,7 +132,6 @@ class ElasticCloudServer:
             raise MCPError(f"Elasticsearch put index failed: {e}")
 
     def http_bulk(self, ndjson: str) -> dict:
-        """POST /_bulk?refresh=true with NDJSON (action line + doc line pairs)."""
         url = f"{self.url}/_bulk?refresh=true"
         data = ndjson.encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=self._headers("application/x-ndjson"), method="POST")
@@ -166,9 +143,7 @@ class ElasticCloudServer:
         except Exception as e:
             raise MCPError(f"Elasticsearch bulk request failed: {e}")
 
-
 def pick_server(servers, *keywords, required=False):
-    """Return the first server whose name contains one of the keywords."""
     kws = [k.lower() for k in keywords if k]
     for s in servers or []:
         name = (getattr(s, "name", "") or "").lower()
@@ -178,17 +153,13 @@ def pick_server(servers, *keywords, required=False):
         raise MCPError(f"No server matched {keywords}")
     return None
 
-
 def pick_elastic(servers, *keywords):
     srv = pick_server(servers, *keywords, required=False)
     if srv is None:
         raise MCPError(f"No Elastic server matched {keywords}")
     return Elastic(srv)
 
-
-# ── Elasticsearch response helpers ──
 def agg(resp, *path):
-    """Walk the response by key path, checking both top-level and `aggregations`."""
     node = resp or {}
     for p in path:
         if not isinstance(node, dict):
@@ -202,9 +173,7 @@ def agg(resp, *path):
         return None
     return node
 
-
 def buckets(node):
-    """Return a list of bucket dicts from an aggregation node (terms or filters shape)."""
     if not node:
         return []
     if isinstance(node, dict):
@@ -215,9 +184,7 @@ def buckets(node):
             return [{"key": k, **(v or {})} for k, v in b.items()]
     return []
 
-
 def val(node, default=0):
-    """Extract .value from an aggregation node (int/float/cardinality/doc_count)."""
     if node is None:
         return default
     if isinstance(node, (int, float)):
@@ -233,20 +200,15 @@ def val(node, default=0):
         return v
     return default
 
-
 def sub(bucket: dict, name: str, default=0):
-    """Extract a sub-aggregation from a bucket by name, returning its value."""
     node = (bucket or {}).get(name)
     if node is None:
         return default
     return val(node, default)
 
-
 def docs(resp: dict) -> list:
-    """Extract the _source documents from a hits list."""
     hits = ((resp or {}).get("hits") or {}).get("hits") or []
     return [h.get("_source") or {} for h in hits]
-
 
 def total_hits(resp: dict) -> int:
     t = ((resp or {}).get("hits") or {}).get("total")
@@ -254,9 +216,7 @@ def total_hits(resp: dict) -> int:
         return int(t.get("value") or 0)
     return int(t or 0)
 
-
 def rng(field: str, gte=None, lt=None, lte=None, gt=None) -> dict:
-    """Build a range filter clause."""
     body = {}
     if gte is not None: body["gte"] = gte
     if gt  is not None: body["gt"]  = gt
@@ -264,8 +224,6 @@ def rng(field: str, gte=None, lt=None, lte=None, gt=None) -> dict:
     if lte is not None: body["lte"] = lte
     return {"range": {field: body}}
 
-
-# ── Date/time helpers ──
 def parse_dt(v):
     if v is None:
         return None
@@ -290,13 +248,11 @@ def parse_dt(v):
     except Exception:
         return None
 
-
 def fmt_dt(dt, with_time=True) -> str:
     if not dt:
         return "—"
     d = dt.astimezone(TZ) if dt.tzinfo else dt.replace(tzinfo=timezone.utc).astimezone(TZ)
     return d.strftime("%d %b %Y %H:%M" if with_time else "%d %b %Y")
-
 
 def age_hours(dt) -> float:
     if not dt:
@@ -304,8 +260,6 @@ def age_hours(dt) -> float:
     d = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     return (datetime.now(timezone.utc) - d).total_seconds() / 3600.0
 
-
-# ── Number / string formatting ──
 def fmt_num(v, dec=None) -> str:
     if v is None:
         return "—"
@@ -319,7 +273,6 @@ def fmt_num(v, dec=None) -> str:
         return f"{f:,.2f}"
     return f"{f:,.{dec}f}"
 
-
 def fmt_pct(v, dec=1, signed=False) -> str:
     if v is None:
         return "—"
@@ -330,13 +283,11 @@ def fmt_pct(v, dec=1, signed=False) -> str:
     sign = "+" if signed and f > 0 else ""
     return f"{sign}{f:.{dec}f}%"
 
-
 def num(s, default=0.0):
     try:
         return float(str(s).replace(",", "").replace("%", "").strip())
     except Exception:
         return default
-
 
 def md_table(headers, rows, limit=None, total=None) -> str:
     if not rows:
@@ -350,10 +301,7 @@ def md_table(headers, rows, limit=None, total=None) -> str:
         out.append(f"\n_Showing {len(shown)} of {total}._")
     return "\n".join(out)
 
-
-# ── Parallel execution ──
 def run_parallel(tasks: dict, rep=None, max_workers=6) -> dict:
-    """Run a dict of {name: fn} concurrently, returning {name: result_or_None}."""
     out = {}
     if not tasks:
         return out
@@ -369,10 +317,7 @@ def run_parallel(tasks: dict, rep=None, max_workers=6) -> dict:
                     rep.issue(f"{name}: query failed — {type(e).__name__}: {str(e)[:160]}")
     return out
 
-
-# ── Report object ──
 class Report:
-    """Collects sections, charts, KPIs, details, banner, subject, summary, facts."""
     def __init__(self, title: str):
         self.title = title
         self.sections = []
@@ -422,7 +367,5 @@ class Report:
             out.append(s["markdown"])
         return "\n\n".join(out)
 
-
-# ── run_agent — no-op (the Streamlit app calls build() directly) ──
 def run_agent(build_fn, role):
     pass

@@ -1,7 +1,7 @@
 """
-core_stub.py — Minimal runtime shim for running the real A4 build(servers) outside the Control Tower.
+core_stub.py — Minimal runtime shim for running the real A4/A6 build(servers) outside the Control Tower.
 
-Implements every helper the A4 source calls, so the A4 file can run unchanged on Render against
+Implements every helper the A4/A6 source calls, so the agent files can run unchanged on Render against
 Elastic Cloud Serverless. Not the production core (that is dev/src/core.py in the tower repo) —
 only the subset needed for QA.
 """
@@ -38,7 +38,7 @@ def funnel(label, count, note, unit): pass
 
 # ── Elastic client ──
 class Elastic:
-    """Wraps an ElasticCloudServer. All search traffic goes through HTTP to Elastic Cloud."""
+    """Wraps an ElasticCloudServer. All traffic goes through HTTP to Elastic Cloud."""
     def __init__(self, server):
         self.server = server
         self._fields_cache = {}
@@ -65,8 +65,7 @@ class Elastic:
     def resolve(self, index: str, *candidates, default=None):
         """Return the first candidate field that exists (case-insensitive).
         If a candidate ends in `.keyword` and that exact name is not in the mapping,
-        also try the base field name without the `.keyword` suffix (for fields that are
-        mapped directly as keyword rather than text+keyword)."""
+        also try the base field name without the `.keyword` suffix."""
         mapping = self.fields(index)
         all_fields = {k.lower(): k for k in mapping.keys()}
         for c in candidates:
@@ -75,7 +74,6 @@ class Elastic:
             cl = c.lower()
             if cl in all_fields:
                 return all_fields[cl]
-            # fallback: strip ".keyword" and try again
             if cl.endswith(".keyword") and cl[:-8] in all_fields:
                 return all_fields[cl[:-8]]
         return default if default is not None else (candidates[0] if candidates else None)
@@ -86,6 +84,15 @@ class Elastic:
     def datasets(self):
         return []
 
+    # ── Write support (for A4 → a4_meter_signals and future indices) ──
+    def put_index(self, index: str, body: dict) -> dict:
+        """Create an index with the given body (idempotent — ignores already-exists)."""
+        return self.server.http_put_index(index, body)
+
+    def bulk(self, ndjson: str) -> dict:
+        """Send NDJSON lines to Elasticsearch _bulk."""
+        return self.server.http_bulk(ndjson)
+
 
 class ElasticCloudServer:
     """Minimal server object: name + HTTP client to Elastic Cloud."""
@@ -94,10 +101,10 @@ class ElasticCloudServer:
         self.url = url.rstrip("/")
         self.api_key = api_key
 
-    def _headers(self):
+    def _headers(self, content_type="application/json"):
         return {
             "Authorization": f"ApiKey {self.api_key}",
-            "Content-Type": "application/json",
+            "Content-Type": content_type,
         }
 
     def http_search(self, index: str, body: dict) -> dict:
@@ -129,6 +136,36 @@ class ElasticCloudServer:
                     out[f"{fname}.{sub_name}"] = sub_meta.get("type", "keyword")
         return out
 
+    def http_put_index(self, index: str, body: dict) -> dict:
+        """PUT /{index} to create it with the given body. Already-exists is ignored."""
+        url = f"{self.url}/{index}"
+        data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=self._headers(), method="PUT")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            # 400 resource_already_exists_exception is fine — index already created
+            if "resource_already_exists_exception" in err_body:
+                return {"acknowledged": True, "already_exists": True}
+            raise MCPError(f"Elasticsearch put index error {e.code}: {err_body[:300]}")
+        except Exception as e:
+            raise MCPError(f"Elasticsearch put index failed: {e}")
+
+    def http_bulk(self, ndjson: str) -> dict:
+        """POST /_bulk?refresh=true with NDJSON (action line + doc line pairs)."""
+        url = f"{self.url}/_bulk?refresh=true"
+        data = ndjson.encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=self._headers("application/x-ndjson"), method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raise MCPError(f"Elasticsearch bulk error {e.code}: {e.read().decode('utf-8')[:300]}")
+        except Exception as e:
+            raise MCPError(f"Elasticsearch bulk request failed: {e}")
+
 
 def pick_server(servers, *keywords, required=False):
     """Return the first server whose name contains one of the keywords."""
@@ -151,34 +188,14 @@ def pick_elastic(servers, *keywords):
 
 # ── Elasticsearch response helpers ──
 def agg(resp, *path):
-    """Walk the response by key path, checking both top-level and `aggregations`.
-
-    Handles:
-      agg(resp, "latest")                       → resp["aggregations"]["latest"]
-      agg(resp, "cls")                          → resp["aggregations"]["cls"]
-      agg(resp, "cls", "m")                     → resp["aggregations"]["cls"]["buckets"][0]["m"]  ← no, this is not right
-      agg(bucket_dict, "failed", "m")           → bucket["failed"]["m"]["value"]  ← no, this is not right either
-
-    Real usage in A4:
-      agg(s0, "latest")                         → max agg node (a dict)
-      agg(res, "health overview")               → whole response (via run_parallel result)
-      agg(res.get("health overview") or {}, "cls")  → the filters agg (a dict with buckets)
-      agg(bat_res, "n")                         → cardinality agg node
-      agg(bat_res, "m")                         → terms agg node (has buckets)
-      agg(d, "model")                           → terms agg node
-      agg(fr, "n")                              → cardinality node
-      agg(fr, "m")                              → terms node
-      agg({"aggregations": b}, "failed", "m")   → the sub-agg "m" inside bucket's "failed"
-    """
+    """Walk the response by key path, checking both top-level and `aggregations`."""
     node = resp or {}
     for p in path:
         if not isinstance(node, dict):
             return None
-        # 1. Direct key (bucket sub-aggs, or explicit {"aggregations": b})
         if p in node:
             node = node[p]
             continue
-        # 2. Inside "aggregations" (top-level response shape)
         if "aggregations" in node and isinstance(node["aggregations"], dict) and p in node["aggregations"]:
             node = node["aggregations"][p]
             continue
@@ -187,15 +204,7 @@ def agg(resp, *path):
 
 
 def buckets(node):
-    """Return a list of bucket dicts from an aggregation node.
-
-    Handles both shapes Elasticsearch returns:
-      · terms agg → buckets is a list of {"key": ..., "doc_count": ..., sub-aggs...}
-      · filters agg → buckets is a dict {key: {"doc_count": ..., sub-aggs...}}
-
-    For the dict shape, this returns [{"key": key, **bucket}, ...] so the caller can always
-    do bucket["key"], bucket["doc_count"], sub(bucket, "m"), etc. — one shape to code against.
-    """
+    """Return a list of bucket dicts from an aggregation node (terms or filters shape)."""
     if not node:
         return []
     if isinstance(node, dict):
@@ -203,13 +212,12 @@ def buckets(node):
         if isinstance(b, list):
             return b
         if isinstance(b, dict):
-            # filters agg shape — normalise to list with "key" field
             return [{"key": k, **(v or {})} for k, v in b.items()]
     return []
 
 
 def val(node, default=0):
-    """Extract .value from an aggregation node (handles int/float wrappers, cardinality, etc.)."""
+    """Extract .value from an aggregation node (int/float/cardinality/doc_count)."""
     if node is None:
         return default
     if isinstance(node, (int, float)):
@@ -367,10 +375,10 @@ class Report:
     """Collects sections, charts, KPIs, details, banner, subject, summary, facts."""
     def __init__(self, title: str):
         self.title = title
-        self.sections = []   # list of {"heading", "markdown"}
-        self.charts = []     # list of {"title", "kind", "rows", "y", "drill"}
-        self.kpis = []       # list of {"key", "label", "value", "unit", "better"}
-        self.details = []    # list of {"key", "label", "columns", "rows", "total", "note"}
+        self.sections = []
+        self.charts = []
+        self.kpis = []
+        self.details = []
         self.issues = []
         self.banner = []
         self.facts = {}
@@ -417,5 +425,4 @@ class Report:
 
 # ── run_agent — no-op (the Streamlit app calls build() directly) ──
 def run_agent(build_fn, role):
-    """Placeholder for the Control Tower entry point. In the QA harness, streamlit_app.py calls build() directly."""
     pass

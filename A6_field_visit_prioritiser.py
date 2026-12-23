@@ -431,8 +431,8 @@ def build(servers):
     rep.kpi("critical", "Burst / overflow visits", len(crit), better="down")
     rep.kpi("suppressed", "Alarmed meters with no visit", suppressed_n)
     rep.kpi("alarmed", f"Meters alarmed ({EPISODE_WINDOW_DAYS} d)", alarmed)
-    rep.kpi("visit_rate", "Visits per 1,000 alarmed meters", (len(visits) / alarmed * 1000) if alarmed else None,
-            fmt="dec", better="down")
+    visit_pct = round(len(visits) / alarmed * 100, 1) if alarmed else None
+    rep.kpi("visit_rate", "Alarmed meters needing a visit", visit_pct, unit="%", better="down")
     rep.facts.update({"day": fmt_dt(latest, False), "visits": len(visits), "critical_visits": len(crit),
                       "meters_below_visit_score": suppressed_n, "self_cleared_episodes": self_cleared,
                       "meters_alarmed_30d": alarmed, "zones": len(by_zone),
@@ -449,7 +449,7 @@ def build(servers):
         f"{fmt_num(len(visits))} premises are on today's visit list, "
         f"{fmt_num(len(by_pri.get('P1', [])))} of them P1 (today) and {fmt_num(len(crit))} for a burst or overflow.",
         f"{fmt_num(suppressed_n)} alarmed meters stay below the visit score and need no crew today.",
-        f"Visits are spread over {fmt_num(len(by_zone))} zones; A4 signals loaded for {fmt_num(len(a4_signals))} scan meters."
+        f"Visits are spread over {fmt_num(len(by_zone))} zones; A4 signals loaded for {fmt_num(len(a4_signals))} scan meters; "f"{fmt_pct(visit_pct)} of alarmed meters need a visit today."
     ]
     return rep
 

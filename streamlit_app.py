@@ -18,6 +18,7 @@ if not ES_URL or not API_KEY:
 AGENT_FILES = {
     "A4 — Logic A (With Dates / Asset Life)": "A4_meter_health_with_data.py",
     "A4 — Logic B (Alarm-Event RUL / No Dates)": "A4_meter_health_without_data.py",
+    "A5 — Reverse-Flow Revenue Assurance": "A5_reverse_flow_revenue.py",
     "A6 — Field Visit Prioritiser": "A6_field_visit_prioritiser.py",
 }
 choice = st.sidebar.radio("Agent logic", list(AGENT_FILES.keys()))

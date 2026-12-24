@@ -1,8 +1,10 @@
 """
-core_stub.py — Minimal runtime shim for running the real A4/A6 build(servers) outside the Control Tower.
+core_stub.py — Minimal runtime shim for running the real A4/A5/A6 build(servers) outside the Control Tower.
 """
 import os
 import json
+import re
+import time
 import math
 import threading
 from datetime import datetime, timedelta, timezone
@@ -16,6 +18,7 @@ NOW = datetime.now(timezone.utc)
 
 STATS = {"suppressed_rows": 0}
 _SUPPRESSED: set = set()
+MODELS_USED = {}
 
 def suppressed(v) -> bool:
     return str(v) in _SUPPRESSED
@@ -23,9 +26,22 @@ def suppressed(v) -> bool:
 class MCPError(RuntimeError):
     pass
 
+# ── Control Tower runtime helpers (stubs for QA harness) ──
 def stage(name):            pass
 def decision(label, detail): pass
 def funnel(label, count, note, unit): pass
+def harness_event(*a, **k): pass
+def log(*a, **k):           pass
+def kill_switch_on() -> bool: return False
+def time_left() -> float:   return 300.0
+def mask_pii(s):            return s
+def state_dir():            return None
+def cell(v, n=200):
+    s = "" if v is None else str(v)
+    return s if len(s) <= n else s[:n - 1] + "…"
+def llm_complete(prompt, user, max_tokens=None, timeout=None, where=None):
+    """No on-prem LLM in QA — investigator degrades to 'not investigated'."""
+    return None
 
 class Elastic:
     def __init__(self, server):

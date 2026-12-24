@@ -36,6 +36,13 @@ SIGNALS_INDEX = "a4_meter_signals"
 SIGNALS_ENABLED = True
 SIGNALS_MAX_AGE_DAYS = 14          # ignore A4 signals older than 2 weekly cycles
 
+# ── A5 → A6 reverse-flow signal feed (optional; degrades to no-op when absent) ──
+A5_SIGNALS_INDEX = "a5_reverse_flow_signals"
+A5_SIGNALS_ENABLED = True
+A5_SIGNALS_MAX_AGE_DAYS = 14
+SIGNAL_BOOST_REVERSE_TAMPER = 2.0      # possible_tampering → P1 Revenue Protection
+SIGNAL_BOOST_REVERSE_ACTIVE = 1.3      # active account with reverse flow
+
 # ── Priority tiers (MoM 1.3: immediate vs schedulable later) ──
 VISIT_PRIORITY_P1 = 20.0           # today / urgent
 VISIT_PRIORITY_P2 = 10.0           # this week
@@ -181,6 +188,36 @@ def _load_a4_signals(es, msns: list) -> dict:
             out[str(b["key"])] = hit
     return out
 
+def _load_a5_signals(es, msns):
+    """Read A5 reverse-flow signals by MSN. Degrades to {} when the index is absent."""
+    if not A5_SIGNALS_ENABLED or not msns:
+        return {}
+    f_msn_sig = es.resolve(A5_SIGNALS_INDEX, "msn", "msn.keyword", default="msn")
+    out = {}
+    for i in range(0, len(msns), 500):
+        part = [str(m) for m in msns[i:i + 500]]
+        r = es.try_search(A5_SIGNALS_INDEX, {
+            "size": 0,
+            "query": {"bool": {"filter": [{"terms": {f_msn_sig: part}}]}},
+            "aggs": {"m": {"terms": {"field": f_msn_sig, "size": len(part)},
+                           "aggs": {"top": {"top_hits": {"size": 1,
+                                                         "sort": [{"run_at": "desc"}],
+                                                         "_source": ["msn", "scenario", "account_status",
+                                                                     "consumption_activity", "likely_cause",
+                                                                     "action", "est_m3_month", "run_at"]}}}}}}
+        })
+        if r is None:
+            break
+        for b in buckets(agg(r, "m")):
+            hit = (docs({"hits": (b.get("top") or {}).get("hits", {})}) or [{}])[0]
+            if not hit:
+                continue
+            run_at = parse_dt(hit.get("run_at"))
+            if run_at and (NOW - run_at).days > A5_SIGNALS_MAX_AGE_DAYS:
+                continue
+            out[str(b["key"])] = hit
+    return out
+
 def _signal_multiplier(sig: dict) -> tuple:
     """(multiplier, reasons) from an A4 signal. 1.0 when no signal or no rule applies."""
     if not sig:
@@ -200,12 +237,13 @@ def _signal_multiplier(sig: dict) -> tuple:
         why.append(f"A4: timeline {tb}")
     return mult, why
 
-def _visit_priority(score: float, sig: dict) -> str:
-    """P1 today / P2 this week / P3 scheduled — MoM 1.3."""
+def _visit_priority(score: float, sig: dict, sig5=None) -> str:
     if sig and sig.get("failed") == "Y":
         return "P1"
     tb = (sig or {}).get("timeline_band") or ""
     if tb in SIGNAL_TIMELINE_P1:
+        return "P1"
+    if sig5 and "tamper" in (sig5.get("likely_cause") or "").lower():
         return "P1"
     if score >= VISIT_PRIORITY_P1:
         return "P1"
@@ -285,7 +323,16 @@ def build(servers):
     elif SIGNALS_ENABLED:
         rep.issue(f"A4 signal index {SIGNALS_INDEX} is empty or not readable: visits use A6's own weights only. "
                   f"Deploy A4 with WRITE_SIGNALS_INDEX=True to populate it — A6 will use signals on its next run.")
-
+      
+    # ── A5 reverse-flow signals (optional; no-op when absent) ──
+    a5_signals = _load_a5_signals(es, [str(b["key"]) for b in mb])
+    if a5_signals:
+        decision("A5 signals loaded",
+                 f"{len(a5_signals)} of {len(mb)} scan meters matched A5's reverse-flow signal table")
+    elif A5_SIGNALS_ENABLED:
+        rep.issue(f"A5 reverse-flow signal index {A5_SIGNALS_INDEX} is empty or not readable: "
+                  f"visits use A4 signals and A6 weights only.")
+      
     open_after = latest - timedelta(hours=OPEN_HOURS)
     premises, suppressed_n, self_cleared, durations = {}, 0, 0, {}
     for b in mb:
@@ -308,6 +355,22 @@ def build(servers):
         mult, sig_why = _signal_multiplier(sig)
         score = round(score * mult, 1)
         why = why + sig_why
+
+              # A5 reverse-flow multipliers
+        sig5 = a5_signals.get(str(b["key"]))
+        if sig5:
+            cause = (sig5.get("likely_cause") or "").lower()
+            scen = (sig5.get("scenario") or "").lower()
+            if "tamper" in cause:
+                score = round(score * SIGNAL_BOOST_REVERSE_TAMPER, 1)
+                why.append(f"A5: possible tampering ×{SIGNAL_BOOST_REVERSE_TAMPER:g}")
+            elif scen.startswith("moved"):
+                # suppress visit for moved-out / disconnected accounts
+                score = 0
+                why.append("A5: moved-out account — no visit")
+            elif scen.startswith("active"):
+                score = round(score * SIGNAL_BOOST_REVERSE_ACTIVE, 1)
+                why.append(f"A5: active account with reverse flow ×{SIGNAL_BOOST_REVERSE_ACTIVE:g}")
 
         key = str(m.get("ContractAccount") or b["key"])
         if suppressed(key) or suppressed(b["key"]):
@@ -332,7 +395,7 @@ def build(servers):
     # ── Priority tagging (MoM 1.3) ──
     for p in visits:
         first_msn = p["meters"][0] if p["meters"] else None
-        p["priority"] = _visit_priority(p["score"], a4_signals.get(first_msn) if first_msn else None)
+        p["priority"] = _visit_priority(p["score"], a4_signals.get(first_msn) if first_msn else None, a5_signals.get(first_msn) if first_msn else None)
     visits.sort(key=lambda p: ({"P1": 0, "P2": 1, "P3": 2}.get(p["priority"], 3), -p["score"]))
     decision("visit threshold", f"{len(visits)} premises reach a visit score of {VISIT_MIN_SCORE:g}; "
                                 f"{suppressed_n} alarmed meters stay below it")

@@ -229,7 +229,6 @@ def _account_status(msn, contract_account, meter_status, disconnections) -> str:
     return ACCT_UNKNOWN
 
 def _consumption_activity(after_m3, before_m3):
-    """Classify consumption activity from per-day m³ (after = last 30d, before = 31-90d ago)."""
     if after_m3 is None:
         return ACT_UNKNOWN
     if after_m3 <= CONSUMPTION_ZERO_M3:
@@ -251,7 +250,6 @@ def _scenario(account_status, consumption_activity) -> str:
 
 def _write_signals_index(es, sig_rows):
     """Write A5 signal rows to a5_reverse_flow_signals (same pattern as A4)."""
-    schema = SIGNAL_SCHEMA_A5_V1
     run_at = NOW.isoformat()
     lines = []
     for doc in sig_rows:
@@ -290,6 +288,11 @@ def build(servers):
     f_msn = alarm_es.resolve(INDEX_ALARM, "MSN.keyword", default="MSN.keyword")
     meta_src = ["MSN", "USN", "ContractAccount", "PremiseType", "AccountClassDesc", "MaterialCode",
                 "ConnectionObject", "geoloc", "MaeterStatus"]
+
+    # Resolve ami_tra-* field names (DeviceID is mapped as keyword directly, not .keyword)
+    f_read_meter = es.resolve(INDEX_READS, F_READ_METER, "DeviceID", default=F_READ_METER)
+    f_read_at = es.resolve(INDEX_READS, F_READ_AT, default=F_READ_AT)
+    f_read_val = es.resolve(INDEX_READS, F_READ_VALUE, default=F_READ_VALUE)
 
     stage("freshness check")
     s0 = alarm_es.search(INDEX_ALARM, {"size": 0, "aggs": {"latest": {"max": {"field": f_at}}}})
@@ -333,26 +336,26 @@ def build(servers):
     tampered = {str(b["key"]) for b in buckets(agg(res.get("tampering alarms") or {}, "m"))}
     ids = [str(b["key"]) for b in mb]
 
-    # Consumption before/after from ami_tra-*
+    # Consumption before/after from ami_tra-* (using resolved field names)
     drops, locs, matched = {}, {}, 0
     if ids:
         stage("consumption before and after")
         split = (latest - timedelta(days=RECENT_DAYS)).isoformat()
         start = (latest - timedelta(days=BASELINE_FROM_DAYS)).isoformat()
-        period = {"hi": {"max": {"field": F_READ_VALUE}}, "lo": {"min": {"field": F_READ_VALUE}},
-                  "t0": {"min": {"field": F_READ_AT}}, "t1": {"max": {"field": F_READ_AT}}}
+        period = {"hi": {"max": {"field": f_read_val}}, "lo": {"min": {"field": f_read_val}},
+                  "t0": {"min": {"field": f_read_at}}, "t1": {"max": {"field": f_read_at}}}
 
         def q_reads(part):
             return lambda: es.try_search(INDEX_READS, {
                 "size": 0,
-                "query": {"bool": {"filter": [{"terms": {F_READ_METER: part}},
-                                              rng(F_READ_AT, gte=start, lt=end)]}},
-                "aggs": {"m": {"terms": {"field": F_READ_METER, "size": len(part)},
+                "query": {"bool": {"filter": [{"terms": {f_read_meter: part}},
+                                              rng(f_read_at, gte=start, lt=end)]}},
+                "aggs": {"m": {"terms": {"field": f_read_meter, "size": len(part)},
                                "aggs": {"loc": {"top_hits": {"size": 1,
                                                              "_source": ["Emirates", "Zone", "District", "Sector"],
-                                                             "sort": [{F_READ_AT: "desc"}]}},
-                                        "after": {"filter": rng(F_READ_AT, gte=split, lt=end), "aggs": period},
-                                        "before": {"filter": rng(F_READ_AT, gte=start, lt=split), "aggs": period}}}}})
+                                                             "sort": [{f_read_at: "desc"}]}},
+                                        "after": {"filter": rng(f_read_at, gte=split, lt=end), "aggs": period},
+                                        "before": {"filter": rng(f_read_at, gte=start, lt=split), "aggs": period}}}}})
 
         def per_day(node):
             hi, lo = sub(node, "hi"), sub(node, "lo")
@@ -419,7 +422,6 @@ def build(servers):
     by_cls = {c: [r for r in rows if r["class"] == c] for c in CLASS_ACTION}
     total_m3 = sum(r["m3"] or 0 for r in rows)
 
-    # Section 1
     crows = [[c, fmt_num(len(v)), fmt_num(sum(r["alarms"] for r in v)),
               fmt_num(sum(r["m3"] or 0 for r in v)), CLASS_ACTION[c]]
              for c, v in by_cls.items()]
@@ -430,7 +432,6 @@ def build(servers):
               [(c, len(v)) for c, v in by_cls.items()],
               drill={"Missing NRV": "nrv", "Possible tampering": "tamper"})
 
-    # Section 1b — by scenario
     by_scen = {}
     for r in rows:
         by_scen.setdefault(r["scenario"], []).append(r)
@@ -443,7 +444,6 @@ def build(servers):
         rep.chart("Reverse-flow meters by scenario", "bar",
                   [(k, len(v)) for k, v in by_scen.items()], y="Meters")
 
-    # Ranked list (with new columns)
     hd = ["Meter (MSN)", "Contract account", "Premise type", "District", "Emirate",
           "Likely cause", "Scenario", "Account status", "Consumption activity",
           "Alarms", "First", "Latest", "Consumption change", "Est. m³/month at risk", "Action"]
@@ -457,13 +457,11 @@ def build(servers):
              for r in rows[:LIST_LIMIT]]
     rep.section("2. Premises ranked by volume at risk", md_table(hd, lrows, LIST_LIMIT, len(rows)))
 
-    # Section 3 — premise type
     pt = [(b["key"], sub(b, "m", 0)) for b in buckets(agg(ov, "ptype"))]
     if pt:
         rep.section("3. Reverse-flow meters by premise type",
                     md_table(["Premise type", "Meters"], [[k, fmt_num(v)] for k, v in pt]))
 
-    # Section 3c — by account status
     by_acct = {}
     for r in rows:
         by_acct.setdefault(r["account_status"], []).append(r)
@@ -475,7 +473,6 @@ def build(servers):
         rep.chart("Reverse-flow meters by account status", "bar",
                   [(k, len(v)) for k, v in by_acct.items()], y="Meters")
 
-    # Section 3d — by consumption activity
     by_act = {}
     for r in rows:
         by_act.setdefault(r["consumption_activity"], []).append(r)
@@ -487,7 +484,6 @@ def build(servers):
         rep.chart("Reverse-flow meters by consumption activity", "bar",
                   [(k, len(v)) for k, v in by_act.items()], y="Meters")
 
-    # Section 4 — by emirate
     by_em = {}
     for r in rows:
         by_em.setdefault(r["emirate"], []).append(r)
@@ -497,7 +493,6 @@ def build(servers):
                          [[k, fmt_num(len(v)), fmt_num(sum(r["m3"] or 0 for r in v))] for k, v in em_sorted]))
     rep.chart("Reverse-flow meters by emirate", "hbar", [(k, len(v)) for k, v in em_sorted], y="Meters")
 
-    # Drill-downs
     dcols = ["Meter (MSN)", "Contract account", "Premise type", "Emirate", "District",
              "Likely cause", "Scenario", "Account status", "Consumption activity",
              "Alarms", "First alarm", "Latest alarm", "Consumption change %",
@@ -527,7 +522,6 @@ def build(servers):
     for k, v in by_act.items():
         lst("act_" + _slug(k), f"Consumption activity: {k}", v, f"Reverse-flow meters with consumption activity {k}.")
 
-    # KPIs / subject / summary
     nrv, tam = len(by_cls["Missing NRV"]), len(by_cls["Possible tampering"])
     funnel("Reverse-flow alarms", total_hits(ov), f"{WINDOW_DAYS} days of wm_alarm-*", "alarms")
     funnel("Meters with reverse flow", rf_meters, "distinct meters (MSN)", "meters")

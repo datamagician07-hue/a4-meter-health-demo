@@ -196,16 +196,35 @@ def _load_a5_signals(es, msns):
     out = {}
     for i in range(0, len(msns), 500):
         part = [str(m) for m in msns[i:i + 500]]
-        r = es.try_search(A5_SIGNALS_INDEX, {
+        body = {
             "size": 0,
-            "query": {"bool": {"filter": [{"terms": {f_msn_sig: part}}]}},
-            "aggs": {"m": {"terms": {"field": f_msn_sig, "size": len(part)},
-                           "aggs": {"top": {"top_hits": {"size": 1,
-                                                         "sort": [{"run_at": "desc"}],
-                                                         "_source": ["msn", "scenario", "account_status",
-                                                                     "consumption_activity", "likely_cause",
-                                                                     "action", "est_m3_month", "run_at"]}}}}}}
-        })
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"terms": {f_msn_sig: part}}
+                    ]
+                }
+            },
+            "aggs": {
+                "m": {
+                    "terms": {"field": f_msn_sig, "size": len(part)},
+                    "aggs": {
+                        "top": {
+                            "top_hits": {
+                                "size": 1,
+                                "sort": [{"run_at": "desc"}],
+                                "_source": [
+                                    "msn", "scenario", "account_status",
+                                    "consumption_activity", "likely_cause",
+                                    "action", "est_m3_month", "run_at"
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        r = es.try_search(A5_SIGNALS_INDEX, body)
         if r is None:
             break
         for b in buckets(agg(r, "m")):
@@ -395,7 +414,10 @@ def build(servers):
     # ── Priority tagging (MoM 1.3) ──
     for p in visits:
         first_msn = p["meters"][0] if p["meters"] else None
-        p["priority"] = _visit_priority(p["score"], a4_signals.get(first_msn) if first_msn else None, a5_signals.get(first_msn) if first_msn else None)
+        p["priority"] = _visit_priority(p["score"],
+                                        a4_signals.get(first_msn) if first_msn else None,
+                                        a5_signals.get(first_msn) if first_msn else None,
+                                       )
     visits.sort(key=lambda p: ({"P1": 0, "P2": 1, "P3": 2}.get(p["priority"], 3), -p["score"]))
     decision("visit threshold", f"{len(visits)} premises reach a visit score of {VISIT_MIN_SCORE:g}; "
                                 f"{suppressed_n} alarmed meters stay below it")

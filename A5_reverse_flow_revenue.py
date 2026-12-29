@@ -324,11 +324,10 @@ def _classify(acct_status, tamper, drop_pct, leakage, sap):
     return CAUSE_NRV
 
 def _scenario(acct_status, activity):
-    """The MoM two-scenario classification."""
     if acct_status == ACCT_INACTIVE or activity in (ACT_ZERO, ACT_FLAT):
         return SCEN_MOVED_OUT
-    if acct_status == ACCT_ACTIVE and activity in (ACT_NORMAL, ACT_HIGH):
-        return SCEN_ACTIVE
+    if acct_status == ACCT_ACTIVE:
+        return SCEN_ACTIVE    # changed — don't require consumption=Normal/High; account status Active + not zero/flat is enough
     return SCEN_UNKNOWN
 
 def _violation_amount(m3, meta):

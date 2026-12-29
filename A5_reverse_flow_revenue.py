@@ -60,7 +60,7 @@ SAP_BATCH = 500
 
 # ── Alarm classes ──
 REVERSE_PHRASES = ["reverse flow"]
-TAMPER_PHRASES = ["tamper"]
+TAMPER_PHRASES = ["tamper", "tampering"]
 LEAKAGE_PHRASES = ["leakage detected"]
 WINDOW_DAYS = 90
 RECENT_DAYS = 30

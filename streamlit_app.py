@@ -110,6 +110,7 @@ def kpi_card(label, value, unit=None):
 # ═══════════════════════════════════════════════════════════════════════════
 
 KPI_DETAIL_MAP = {
+    # ── A4 keys ──
     "high_risk": ["high_risk", "scored"],
     "high-risk": ["high_risk", "scored"],
     "medium_risk": ["medium_risk"],
@@ -124,6 +125,31 @@ KPI_DETAIL_MAP = {
     "overdue battery": ["battery", "scored"],
     "scored": ["scored"],
     "meters scored": ["scored"],
+    # ── A5 keys ──
+    "active": ["active", "all"],
+    "active with reverse flow": ["active", "all"],
+    "inactive": ["inactive", "all"],
+    "inactive / moved-out": ["inactive", "all"],
+    "violation_z9": ["violation_z9", "all"],
+    "violation (z9)": ["violation_z9", "all"],
+    "inspection_zm": ["inspection_zm", "all"],
+    "inspection / replacement (zm)": ["inspection_zm", "all"],
+    "total_aed": ["all"],
+    "total violation amount": ["all"],
+    "violation_aed": ["violation_z9", "all"],
+    "violation (z9) amount": ["violation_z9", "all"],
+    "m3": ["all"],
+    "est. m³/month at risk": ["all"],
+    "m³/month at risk": ["all"],
+    # ── A6 keys ──
+    "visits": ["visits"],
+    "visits today": ["visits"],
+    "critical": ["critical_visits", "visits"],
+    "burst / overflow visits": ["critical_visits", "visits"],
+    "suppressed": ["suppressed"],
+    "alarmed meters with no visit": ["suppressed"],
+    "alarmed": ["alarmed"],
+    "meters alarmed": ["alarmed"],
 }
 
 def _find_detail(rep, key):

@@ -9,8 +9,9 @@ ENHANCEMENTS:
   · Communication alarm class (Gateway/SIM/GSM/Meter Communication)
   · SAP notification maintenance history per meter
   · Active-account filter (activeaccountupd-2026.Status)
-  · Rep.detail drill-downs for every KPI (View list + CSV)
+  · **ZM active suppression** — skip visits for meters with open QMART=ZM inspection
   · Visit rate % (out of 100, not 1,000)
+  · Rep.detail drill-downs for every KPI (View list + CSV)
 """
 # ═══════════════════════════════ CONFIGURATION ═══════════════════════════════
 
@@ -60,6 +61,9 @@ ACC_FIELD_DISTRICT = "District"
 ACC_FIELD_PREMISE = "PremiseTypeEN"
 ACC_BATCH = 500
 
+# ZM active suppression (per your business rule)
+ZM_SUPPRESSION_ENABLED = True
+
 # Alarm classes
 ALARM_PHRASES = {
     "Burst pipe": ["burst"], "Overflow": ["overflow"], "Leak": ["leak"], "Tampering": ["tamper", "tampering"],
@@ -99,7 +103,7 @@ FLOW = {
  "sources": [
   ["HES", "wm_alarm-*", "Water-meter alarms"],
   ["HES", "ami-wat-daily-readings", "Zone and district per meter"],
-  ["SAP", "sap-qa-crm-viqmel-notifications", "Work-order outcomes + maintenance history"],
+  ["SAP", "sap-qa-crm-viqmel-notifications", "Work-order outcomes + maintenance history + ZM active check"],
   ["HES", "activeaccountupd-2026", "Account status, region"],
   ["HES", "a4_meter_signals", "Meter health (optional)"],
   ["HES", "a5_reverse_flow_signals", "Reverse-flow signals (optional)"],
@@ -109,6 +113,7 @@ FLOW = {
   "Score each premise from open episodes",
   "Read A4 + A5 signals (optional)",
   "Filter moved-out accounts (activeaccountupd-2026.Status)",
+  "**Suppress meters with an open QMART=ZM inspection**",
   "Apply multipliers and timeline bands; tag P1/P2/P3",
   "One visit per premise with all its work, grouped by zone",
  ],
@@ -116,6 +121,7 @@ FLOW = {
   "Daily visit list email (Field Operations, AMI)",
   "Dashboard KPIs, charts, drill-down lists",
   "Priority breakdown P1/P2/P3",
+  "Under ZM inspection — no visit list",
  ]
 }
 
@@ -300,6 +306,7 @@ def _account_suppressed(acct):
     return False
 
 def _load_maintenance_history(es, accounts):
+    """Read SAP notifications per contract account — includes ZM active check."""
     if not accounts:
         return {}
     out = {}
@@ -320,6 +327,20 @@ def _load_maintenance_history(es, accounts):
                                     "zm": {"filter": {"bool": {"should": [
                                         {"term": {"QMART.keyword": "ZM"}},
                                         {"match_phrase": {"QMART": "ZM"}}
+                                    ]}}},
+                                    "zm_open": {"filter": {"bool": {"must": [
+                                        {"bool": {"should": [
+                                            {"term": {"QMART.keyword": "ZM"}},
+                                            {"match_phrase": {"QMART": "ZM"}}
+                                        ]}},
+                                        {"term": {"is_open": True}}
+                                    ]}}},
+                                    "zm_done": {"filter": {"bool": {"must": [
+                                        {"bool": {"should": [
+                                            {"term": {"QMART.keyword": "ZM"}},
+                                            {"match_phrase": {"QMART": "ZM"}}
+                                        ]}},
+                                        {"term": {"is_completed": True}}
                                     ]}}}}}}
         }
         r = es.try_search(INDEX_NOTIF, query)
@@ -332,6 +353,8 @@ def _load_maintenance_history(es, accounts):
                                   (b.get("last") or {}).get("value"))),
                 "z9": int(sub(b, "z9", 0) or 0),
                 "zm": int(sub(b, "zm", 0) or 0),
+                "zm_open": int(sub(b, "zm_open", 0) or 0),
+                "zm_done": int(sub(b, "zm_done", 0) or 0),
             }
     return out
 
@@ -418,11 +441,16 @@ def build(servers):
     contract_accounts = list({str(_s(_meta(b).get("ContractAccount"))) for b in mb if _meta(b).get("ContractAccount")})
     maint_history = _load_maintenance_history(es, contract_accounts)
     if maint_history:
+        zm_open_total = sum(m.get("zm_open", 0) for m in maint_history.values())
         decision("maintenance history loaded",
-                 f"{len(maint_history)} of {len(contract_accounts)} contract accounts have SAP notifications")
+                 f"{len(maint_history)} of {len(contract_accounts)} contract accounts have SAP notifications "
+                 f"(ZM open: {zm_open_total})")
 
     open_after = latest - timedelta(hours=OPEN_HOURS)
     premises, self_cleared, durations, suppressed_accounts = {}, 0, {}, 0
+    zm_suppressed_meters = []
+    zm_suppressed_n = 0
+
     for b in mb:
         m = _meta(b)
         k = str(b["key"])
@@ -430,6 +458,21 @@ def build(servers):
         if _account_suppressed(acct):
             suppressed_accounts += 1
             continue
+
+        # ZM active suppression — skip the visit if the meter has an open ZM inspection
+        ca_zm = str(m.get("ContractAccount") or acct.get("AccountNumber") or "")
+        maint_zm = maint_history.get(ca_zm) or {}
+        zm_open_count = int(maint_zm.get("zm_open", 0) or 0)
+        if ZM_SUPPRESSION_ENABLED and zm_open_count > 0:
+            zm_suppressed_meters.append({
+                "msn": k, "contract_account": ca_zm,
+                "premise": _s(m.get("PremiseType")) or _s(acct.get("PremiseTypeEN")),
+                "region": _s(acct.get("RegionName")),
+                "zm_open": zm_open_count,
+            })
+            zm_suppressed_n += 1
+            continue
+
         eps = {}
         for x in buckets(b.get("cls")):
             if not x.get("doc_count"):
@@ -469,18 +512,18 @@ def build(servers):
     if suppressed_accounts:
         decision("moved-out accounts suppressed",
                  f"{suppressed_accounts} INACTIVE/DISCONNECTED or past MoveOutDate suppressed")
+    if zm_suppressed_n:
+        decision("ZM active suppressed",
+                 f"{zm_suppressed_n} meters under ZM inspection — no visit")
 
-    # Premises below visit threshold → drop
-    visits = []
-    for p in premises.values():
-        if p["score"] >= VISIT_MIN_SCORE:
-            visits.append(p)
+    visits = [p for p in premises.values() if p["score"] >= VISIT_MIN_SCORE]
     visits = sorted(visits, key=lambda p: -p["score"])
 
-    # True suppressed_n = alarmed meters NOT in any visit
     visit_msns_set = {mm for p in visits for mm in p["meters"]}
     all_alarmed_msns = [str(b["key"]) for b in mb]
-    suppressed_n = len([k for k in all_alarmed_msns if k not in visit_msns_set])
+    suppressed_n = len([k for k in all_alarmed_msns if k not in visit_msns_set]) - zm_suppressed_n
+    if suppressed_n < 0:
+        suppressed_n = 0
 
     for p in visits:
         first_msn = p["meters"][0] if p["meters"] else None
@@ -528,7 +571,8 @@ def build(servers):
                           "Score", "Open alarms", "Work on site", "Past notif", "Last notif"],
                          rows, LIST_LIMIT, len(visits))
                 + f"\n\n_Priority: P1 today, P2 this week, P3 scheduled. Score = A6 episode score × "
-                  f"A4 multiplier × A5 multiplier. Visit at {VISIT_MIN_SCORE:g}+._")
+                  f"A4 multiplier × A5 multiplier. Visit at {VISIT_MIN_SCORE:g}+. "
+                  f"Meters under active ZM inspection are excluded (see Section 5)._")
 
     by_pri = {}
     for p in visits:
@@ -564,6 +608,7 @@ def build(servers):
                 md_table(["Alarm class", "Meters alarmed", "Episodes on scored meters", "Median episode (days)", "On site"], erows))
     rep.chart("Visits vs suppressed", "donut", [("Visit", len(visits)), ("Below visit score", suppressed_n)])
 
+    # ── Section 4 — work-order outcomes ──
     out = res.get("work-order outcomes")
     if out:
         codes = [(b["key"], b["doc_count"]) for b in buckets(agg(out, "code"))]
@@ -572,6 +617,15 @@ def build(servers):
         rep.section("4. Work-order outcomes (SAP notifications)",
                     md_table(["Outcome code", "Notifications"], [[k, fmt_num(n)] for k, n in codes])
                     + (f"\n\n_No fault found: {fmt_pct(nff / tot * 100)} of coded outcomes._" if tot else ""))
+
+    # ── Section 5 — ZM active suppressed ──
+    if zm_suppressed_meters:
+        rep.section("5. Under ZM inspection — no visit",
+                    md_table(["Meter (MSN)", "Contract account", "Premise type", "Region", "ZM open count"],
+                             [[x["msn"], x["contract_account"], x["premise"], x["region"], x["zm_open"]]
+                              for x in zm_suppressed_meters], LIST_LIMIT, zm_suppressed_n)
+                    + "\n\n_Meters with an open QMART=ZM SAP notification — inspection / replacement "
+                      "already in progress. No crew visit needed._")
 
     # ── Drill-downs ──
     dcols = ["#", "Priority", "Meter(s)", "Contract account", "Premise type", "Zone/Region",
@@ -592,12 +646,10 @@ def build(servers):
                [drow(p, i + 1) for i, p in enumerate(visits)],
                total=len(visits),
                note="All premises that reach the visit score threshold today.")
-
     rep.detail("critical_visits", "Burst / overflow visits", dcols,
                [drow(p, i + 1) for i, p in enumerate(crit)],
                total=len(crit),
                note="Premises with a burst pipe or overflow alarm — attend first.")
-
     rep.detail("visits_p1", "P1 visits — today", dcols,
                [drow(p, i + 1) for i, p in enumerate(by_pri.get("P1", []))],
                total=len(by_pri.get("P1", [])))
@@ -615,6 +667,10 @@ def build(servers):
             continue
         m = _meta(b)
         acct = accounts.get(k) or {}
+        ca_zm = str(m.get("ContractAccount") or acct.get("AccountNumber") or "")
+        maint_zm = maint_history.get(ca_zm) or {}
+        if ZM_SUPPRESSION_ENABLED and int(maint_zm.get("zm_open", 0) or 0) > 0:
+            continue   # already listed under zm_suppressed
         suppressed_meters.append([k, _s(m.get("ContractAccount")), _s(m.get("PremiseType")),
                                   _s(acct.get("RegionName")), int(b["doc_count"])])
     rep.detail("suppressed", "Alarmed meters with no visit",
@@ -634,6 +690,13 @@ def build(servers):
                alarmed_meters, total=len(alarmed_meters),
                note="All meters with an actionable alarm in the last 30 days.")
 
+    rep.detail("zm_suppressed", "Under ZM inspection — no visit",
+               ["Meter (MSN)", "Contract account", "Premise type", "Region", "ZM open count"],
+               [[x["msn"], x["contract_account"], x["premise"], x["region"], x["zm_open"]]
+                for x in zm_suppressed_meters],
+               total=zm_suppressed_n,
+               note="Meters with an open QMART=ZM SAP notification — inspection already in progress.")
+
     # ── KPIs ──
     funnel("Alarms in the last 30 days", total_hits(ov), "all wm_alarm-* alarms", "alarms")
     funnel("Meters with any alarm", alarmed, "distinct meters (MSN)", "meters")
@@ -649,6 +712,7 @@ def build(servers):
     rep.kpi("suppressed", "Alarmed meters with no visit", suppressed_n)
     rep.kpi("alarmed", f"Meters alarmed ({EPISODE_WINDOW_DAYS} d)", alarmed)
     rep.kpi("visit_rate", "Visit rate %", visit_rate_pct, better="down")
+    rep.kpi("zm_suppressed", "Under ZM inspection — no visit", zm_suppressed_n, better="down")
 
     rep.facts.update({
         "day": fmt_dt(latest, False), "visits": len(visits), "critical_visits": len(crit),
@@ -660,18 +724,21 @@ def build(servers):
         "visits_p3": len(by_pri.get("P3", [])),
         "moved_out_suppressed": suppressed_accounts,
         "maintenance_history_loaded": len(maint_history),
+        "zm_suppressed": zm_suppressed_n,
         "visit_rate_pct": visit_rate_pct,
     })
     rep.subject = (f"Field visits – {NOW.strftime('%d %b %Y')}: {fmt_num(len(visits))} visits "
                    f"({fmt_num(len(by_pri.get('P1', [])))} P1, {fmt_num(len(crit))} urgent), "
-                   f"{fmt_num(suppressed_n)} alarmed meters need no visit")
+                   f"{fmt_num(suppressed_n)} alarmed meters need no visit"
+                   + (f", {fmt_num(zm_suppressed_n)} under ZM inspection" if zm_suppressed_n else ""))
     if rep.banner:
         rep.subject = "[DATA STALE] " + rep.subject
     rep.summary = [
         f"{fmt_num(len(visits))} premises are on today's visit list, "
         f"{fmt_num(len(by_pri.get('P1', [])))} of them P1 (today) and {fmt_num(len(crit))} for a burst or overflow.",
         f"{fmt_num(suppressed_n)} alarmed meters stay below the visit score and need no crew today; "
-        f"{fmt_num(suppressed_accounts)} moved-out accounts suppressed.",
+        f"{fmt_num(suppressed_accounts)} moved-out accounts suppressed"
+        + (f"; {fmt_num(zm_suppressed_n)} under ZM inspection" if zm_suppressed_n else "") + ".",
         f"Visits are spread over {fmt_num(len(by_zone))} zones; A4 signals loaded for {fmt_num(len(a4_signals))} meters, "
         f"A5 signals for {fmt_num(len(a5_signals))} meters."
     ]

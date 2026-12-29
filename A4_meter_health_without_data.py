@@ -1,5 +1,5 @@
 """
-A4 · Meter Health & Replacement — Logic B (Alarm-Event RUL, no dates).
+A4 · Meter Health & Replacement — LOGIC B (Alarm-Event RUL, no dates).
 
 Uses ONLY alarm history and the model warning period — no installation, manufacturing,
 or warranty dates. Answers: "Given this meter has already started warning, how many
@@ -11,13 +11,12 @@ ANCHOR HIERARCHY (degrade-safe, each level a config toggle):
   3. First-seen-of-any-alarm (optional) → lower bound on age proxy (weak, index retention)
   4. No anchor → basis = "no anchor" (meter is not alarming)
 
-Everything else (scoring, brand from USN, signal contract, fleet demand, drill-downs) is
-identical to Logic A — the only difference is the timeline band's anchor.
+Account status (`Status` / `MoveOutDate`) from `activeaccountupd-2026` suppresses moved-out
+accounts from the urgency list (shown in drill-downs, reported separately).
 """
 # ═══════════════════════════════ CONFIGURATION ═══════════════════════════════
 
 import hashlib
-import json
 
 AGENT_DIR = "A4_meter_health_without_data"
 AGENT_TITLE = "Meter Health & Replacement — Alarm-Event RUL"
@@ -30,6 +29,14 @@ ALARM_SERVER_KEYWORDS = ("HES", "Water Alarm")
 INDEX_ALARM = "wm_alarm-*"
 INDEX_READS = "ami-wat-daily-readings"
 INDEX_AGG = "wmamiagg*"
+INDEX_ACCOUNTS = "activeaccountupd-2026"
+ACCOUNTS_FIELD_METER = "MeterNumber.keyword"
+ACCOUNTS_FIELD_STATUS = "Status.keyword"
+ACCOUNTS_FIELD_MOVEOUT = "MoveOutDate"
+ACCOUNTS_FIELD_REGION = "RegionName.keyword"
+ACCOUNTS_FIELD_DISTRICT = "District.keyword"
+ACCOUNTS_FIELD_PREMISE = "PremiseTypeEN.keyword"
+ACCOUNTS_BATCH = 500
 
 # ── Alarm classes ──
 ALARM_PHRASES = {
@@ -41,7 +48,6 @@ ALARM_PHRASES = {
 }
 HEALTH_CLASSES = ["Battery low", "Temporary error", "Temperature error", "Air in pipe"]
 
-# ── Extended classes (0 pts default) ──
 EXTRA_ALARM_PHRASES = {
     "Leakage": ["leakage detected"],
     "Tamper": ["tampering alarm"],
@@ -77,7 +83,7 @@ FAILED_SCANNED = 5000
 LOCATION_BATCH = 500
 STALE_AFTER_HOURS = 48
 
-# ── Alarm-event anchor hierarchy (Logic B) ──
+# ── Alarm-event anchor hierarchy ──
 BATTERY_HISTORY_DAYS = 90
 USE_CONSUMPTION_FALLBACK = True
 USE_FIRST_SEEN_FALLBACK = True
@@ -85,7 +91,6 @@ CONSUMPTION_DROP_THRESHOLD = 40
 CONSUMPTION_DAYS_RECENT = 30
 CONSUMPTION_DAYS_BASELINE = 90
 
-# ── Model warning periods (days from first warning to replacement) ──
 MODEL_WARNING_TO_REPLACEMENT_DAYS = {
     "MTRWAHY015": 90, "MTRWAHYW25": 90, "MTRWAHY025": 90,
     "MTRWAITWH7": 90, "MTRWAIT016": 60,
@@ -94,12 +99,10 @@ MODEL_WARNING_TO_REPLACEMENT_DAYS = {
 }
 DEFAULT_WARNING_TO_REPLACEMENT_DAYS = 90
 
-# ── Uncertainty + procurement buffer ──
 RUL_OPTIMISTIC_MULT = 0.5
 RUL_CONSERVATIVE_MULT = 1.5
 PROCUREMENT_SAFETY_BUFFER = 0.20
 
-# ── Timeline bands ──
 TIMELINE_DAYS_BANDS = [
     (0,      "Overdue — replace now"),
     (30,     "0–30 days"),
@@ -110,7 +113,6 @@ TIMELINE_DAYS_BANDS = [
 ]
 PROCUREMENT_QUARTERS = 4
 
-# ── Score-based timeline (weeks) ──
 TIMELINE_BANDS = [
     (40, "0–2 weeks"),
     (25, "2–4 weeks"),
@@ -129,13 +131,13 @@ ENRICHERS = {
 USN_BRAND_PREFIX_LEN = 3
 BRAND_NAMES = {}
 
-# ── Signal contract to Agent 6 ──
+# Signal contract (now includes Account status)
 SIGNAL_SCHEMA_V1 = [
     "Meter (MSN)", "Risk", "Score", "Timeline (weeks)", "Timeline band", "Failed", "Battery low",
     "Brand", "Model", "Contract account", "Premise type", "Connection object",
-    "Lat", "Lon", "Age (years)", "Age basis", "Why",
+    "Lat", "Lon", "Age (years)", "Age basis", "Account status", "Why",
 ]
-WRITE_SIGNALS_INDEX = True
+WRITE_SIGNALS_INDEX = False
 SIGNALS_INDEX = "a4_meter_signals"
 SIGNALS_RUN_FIELD = "run_at"
 
@@ -143,7 +145,8 @@ FLOW = {
  "sources": [
   ["HES", "wm_alarm-*", "Water-meter alarms — first battery alarm anchors the RUL"],
   ["HES", "ami-wat-daily-readings", "Daily reads and read gaps per meter"],
-  ["HES", "wmamiagg*", "Installed meters per model (failure-rate denominator)"]
+  ["HES", "wmamiagg*", "Installed meters per model (failure-rate denominator)"],
+  ["HES", "activeaccountupd-2026", "Account status, move-out date, region"],
  ],
  "steps": [
   "Count meters with each health alarm in the last 7 days",
@@ -151,14 +154,14 @@ FLOW = {
   "Find the first battery-low alarm (90-day lookback) as the RUL anchor",
   "Estimate days-to-replacement: warning days − days since first battery alarm",
   "Fallback to consumption drop / first-seen proxy if no battery alarm",
-  "Rank meters to replace before failure; forecast fleet demand: installed ÷ expected life",
-  "Failure rate by meter model for batch replacement",
-  "Emit A4 → A6 signal table and write it to a4_meter_signals"
+  "Suppress moved-out accounts from the urgency list (status from active accounts)",
+  "Rank meters to replace before failure; forecast fleet demand",
+  "Emit A4 → A6 signal table (incl. Account status)"
  ],
  "outputs": [
   "Weekly replacement list email",
   "Dashboard KPIs, charts and drill-down lists",
-  "A4 → A6 signal feed (Elastic index a4_meter_signals)"
+  "A4 → A6 signal feed"
  ]
 }
 
@@ -215,6 +218,42 @@ def _brand_from_usn(usn):
         return None
     p = str(usn)[:USN_BRAND_PREFIX_LEN].upper()
     return BRAND_NAMES.get(p, p) if p else None
+
+def _load_accounts(es, msns):
+    if not msns:
+        return {}
+    out = {}
+    for i in range(0, len(msns), ACCOUNTS_BATCH):
+        part = [str(m) for m in msns[i:i + ACCOUNTS_BATCH]]
+        r = es.try_search(INDEX_ACCOUNTS, {
+            "size": 0,
+            "query": {"bool": {"filter": [{"terms": {ACCOUNTS_FIELD_METER: part}}]}},
+            "aggs": {"m": {"terms": {"field": ACCOUNTS_FIELD_METER, "size": len(part)},
+                           "aggs": {"top": {"top_hits": {"size": 1, "sort": [{"SyncDate": "desc"}],
+                                                          "_source": [
+                                                              "MeterNumber", "Status", "MoveOutDate",
+                                                              "RegionName", "District",
+                                                              "PremiseTypeEN", "AccountClass",
+                                                              "AccountNumber"
+                                                          ]}}}}}}})
+        if r is None:
+            break
+        for b in buckets(agg(r, "m")):
+            src = (docs({"hits": (b.get("top") or {}).get("hits", {})}) or [{}])[0]
+            if src:
+                out[str(b["key"])] = src
+    return out
+
+def _account_suppressed(acct):
+    if not acct:
+        return False
+    st = str(acct.get("Status") or "").upper()
+    if st in ("INACTIVE", "DISCONNECTED", "CLOSED", "TERMINATED"):
+        return True
+    mo = parse_dt(acct.get("MoveOutDate"))
+    if mo and mo.year < 9000 and mo <= NOW:
+        return True
+    return False
 
 def _timeline(score, age_ratio=None):
     for min_score, label in TIMELINE_BANDS:
@@ -300,41 +339,6 @@ def _extra_class_counts(bucket):
 def merge_meters(top, extra):
     seen = {str(b["key"]) for b in top}
     return top + [b for b in extra if str(b["key"]) not in seen]
-
-def _write_signals_index(es, sig_rows):
-    """Write A4 signal rows (SIGNAL_SCHEMA_V1 order) to SIGNALS_INDEX.
-    Uses _id = MSN so re-runs overwrite cleanly."""
-    schema = SIGNAL_SCHEMA_V1
-    idx_map = {
-        "Meter (MSN)": "msn", "Risk": "risk", "Score": "score",
-        "Timeline (weeks)": "timeline", "Timeline band": "timeline_band",
-        "Failed": "failed", "Battery low": "battery_low",
-        "Brand": "brand", "Model": "model", "Contract account": "contract_account",
-        "Premise type": "premise_type", "Connection object": "connection_object",
-        "Lat": "lat", "Lon": "lon", "Age (years)": "age_years",
-        "Age basis": "age_basis", "Why": "why",
-    }
-    run_at = NOW.isoformat()
-    lines = []
-    for row in sig_rows:
-        doc = {}
-        for i, col in enumerate(schema):
-            key = idx_map.get(col, col.lower().replace(" ", "_"))
-            if i < len(row):
-                doc[key] = row[i]
-        doc["run_at"] = run_at
-        lines.append(json.dumps({"index": {"_index": SIGNALS_INDEX, "_id": str(doc.get("msn"))}}))
-        lines.append(json.dumps(doc))
-    es.put_index(SIGNALS_INDEX, {
-        "mappings": {"properties": {
-            "msn": {"type": "keyword"}, "risk": {"type": "keyword"}, "score": {"type": "integer"},
-            "timeline": {"type": "keyword"}, "timeline_band": {"type": "keyword"},
-            "failed": {"type": "keyword"}, "battery_low": {"type": "keyword"},
-            "brand": {"type": "keyword"}, "model": {"type": "keyword"},
-            "run_at": {"type": "date"},
-        }}
-    })
-    es.bulk("\n".join(lines) + "\n")
 
 def build(servers):
     rep = Report(AGENT_TITLE)
@@ -474,6 +478,13 @@ def build(servers):
                 if dt:
                     first_bat_90d[str(b["key"])] = dt
 
+    accounts = _load_accounts(es, ids)
+    if accounts:
+        decision("active accounts loaded",
+                 f"{len(accounts)} of {len(ids)} scored meters matched {INDEX_ACCOUNTS} by MeterNumber")
+    else:
+        rep.issue(f"{INDEX_ACCOUNTS} not readable or empty: account status filter is not applied.")
+
     ov = {b["key"]: b for b in buckets(agg(res.get("health overview") or {}, "cls"))}
     orows, chart = [], []
     for cls in ALARM_PHRASES:
@@ -489,6 +500,7 @@ def build(servers):
               drill={"Hardware failure": "failed"})
 
     scored = []
+    suppressed_accounts = 0
     for b in mb:
         counts = {c: int(x["doc_count"]) for c, x in ((x["key"], x) for x in buckets(b.get("cls")))}
         gap = gaps.get(str(b["key"]))
@@ -497,10 +509,17 @@ def build(servers):
         if suppressed(b["key"]) or suppressed(m.get("ContractAccount", "")):
             STATS["suppressed_rows"] += 1
             continue
+        acct = accounts.get(str(b["key"]))
+        if _account_suppressed(acct):
+            suppressed_accounts += 1
+            continue
         first_bat = parse_dt(((b.get("first_battery") or {}).get("t") or {}).get("value_as_string"))
         scored.append({"pts": pts, "msn": str(b["key"]), "meta": m, "why": why, "first_bat": first_bat,
                        "counts": counts, "alarms": int(b["doc_count"]), "gap": int(gap) if gap else 0,
-                       "_bucket": b})
+                       "acct": acct or {}, "_bucket": b})
+    if suppressed_accounts:
+        decision("moved-out accounts suppressed",
+                 f"{suppressed_accounts} alarmed meters had INACTIVE/DISCONNECTED status or past MoveOutDate and were excluded")
     scored.sort(key=lambda s: -s["pts"])
 
     for s in scored:
@@ -515,6 +534,7 @@ def build(servers):
             s["why"].append(f"tamper ×{s['xcounts']['Tamper']}")
         if ENRICHERS.get("comms") and s["xcounts"].get("Comms"):
             s["why"].append(f"comms ×{s['xcounts']['Comms']}")
+        s["account_status"] = str(s.get("acct", {}).get("Status") or "—")
 
     high = [s for s in scored if s["pts"] >= HIGH_RISK_SCORE]
     medium = [s for s in scored if MEDIUM_RISK_SCORE <= s["pts"] < HIGH_RISK_SCORE]
@@ -536,15 +556,21 @@ def build(servers):
 
     def drow(s):
         m = s["meta"]
+        acct = s.get("acct") or {}
         return [s["msn"], _s(m.get("USN")), _s(m.get("ContractAccount")), _s(m.get("PremiseType")),
                 _s(m.get("MaterialCode")), s["brand"] or "—", s["pts"], band(s["pts"]),
                 s["timeline_band"], s["timeline"], s["rul"].get("basis"),
+                s.get("account_status") or "—",
+                _s(acct.get("RegionName")), _s(acct.get("District")), _s(acct.get("PremiseTypeEN")),
                 "; ".join(s["why"]),
                 fmt_dt(s["first_bat_effective"], False) if s["first_bat_effective"] else None,
                 s["alarms"], s["gap"] or None, _s(m.get("AccountClassDesc")), _s(m.get("MaeterStatus"))]
+
     dcols = ["Meter (MSN)", "Module (USN)", "Contract account", "Premise type", "Model", "Brand", "Score", "Risk",
-             "Timeline band", "Score timeline", "RUL basis", "Why", "First battery alarm",
-             f"Alarms ({HEALTH_WINDOW_DAYS} d)", "Days without a read", "Account class", "Meter status"]
+             "Timeline band", "Score timeline", "RUL basis", "Account status", "Region", "District (account)",
+             "Premise (account)", "Why", "First battery alarm", f"Alarms ({HEALTH_WINDOW_DAYS} d)",
+             "Days without a read", "Account class", "Meter status"]
+
     rep.detail("high_risk", "High-risk meters", dcols, [drow(s) for s in high],
                note=f"Health score {HIGH_RISK_SCORE} or more: replace before failure.")
     rep.detail("medium_risk", "Medium-risk meters", dcols, [drow(s) for s in medium],
@@ -621,6 +647,7 @@ def build(servers):
                              demand_rows))
 
     failed_ids = {str(b["key"]) for b in buckets(agg(fr, "m"))}
+
     def _signal_row(s):
         m, ll = s["meta"], _latlon(s["meta"].get("geoloc"))
         return [s["msn"], band(s["pts"]), s["pts"], s["timeline"], s["timeline_band"],
@@ -629,36 +656,31 @@ def build(servers):
                 _s(s.get("brand")), _s(m.get("MaterialCode")), _s(m.get("ContractAccount")),
                 _s(m.get("PremiseType")), _s(m.get("ConnectionObject")),
                 ll[0] if ll else None, ll[1] if ll else None,
-                None, s["rul"].get("basis"), "; ".join(s["why"])]
+                None, s["rul"].get("basis"), s.get("account_status") or "—", "; ".join(s["why"])]
+
     sig_rows = [_signal_row(s) for s in scored]
     rep.detail("signals", "Meter signals for Field Visit Prioritiser (A4 → A6 contract v1)",
                SIGNAL_SCHEMA_V1, sig_rows,
                note="Versioned handoff to Agent 6. A6 applies its own dispatch rules.")
 
-    if WRITE_SIGNALS_INDEX and sig_rows:
-        try:
-            _write_signals_index(es, sig_rows)
-            decision("signals index", f"wrote {len(sig_rows)} signal rows to {SIGNALS_INDEX}")
-        except Exception as e:
-            rep.issue(f"Could not write signals to {SIGNALS_INDEX}: {type(e).__name__}: {str(e)[:160]}")
-
     bat = int(sub(ov.get("Battery low") or {}, "m", 0) or 0) if ov.get("Battery low") else 0
     overdue_battery = sum(1 for s in bat_meters if s["rul"]["days"] is not None and s["rul"]["days"] <= 0)
     brows = [drow(s) for s in scored if s["counts"].get("Battery low")]
     rep.detail("battery", f"Battery-low meters ({HEALTH_WINDOW_DAYS} d)", dcols, brows, total=bat)
+
     rep.kpi("high_risk", "High-risk meters", len(high), better="down")
     rep.kpi("battery", f"Battery-low meters ({HEALTH_WINDOW_DAYS} d)", bat, better="down")
     rep.kpi("medium_risk", "Medium-risk meters", len(medium), better="down")
     rep.kpi("failed", f"Hardware failures ({HEALTH_WINDOW_DAYS} d)", failed_n, better="down")
     rep.kpi("overdue_battery", "Overdue battery replacements", overdue_battery, better="down")
     rep.kpi("scored", "Meters scored", len(scored))
+
     rep.facts.update({
         "window_end": fmt_dt(latest, False), "window_days": HEALTH_WINDOW_DAYS,
         "high_risk_meters": len(high), "medium_risk_meters": len(medium),
         "hardware_failures": failed_n, "battery_low_meters": bat,
         "overdue_battery_replacements": overdue_battery, "meters_scored": len(scored),
-        "signals_emitted": len(sig_rows),
-        "signals_index_written": len(sig_rows) if WRITE_SIGNALS_INDEX else 0,
+        "accounts_loaded": len(accounts), "moved_out_suppressed": suppressed_accounts,
     })
     rep.subject = (f"Meter health (alarm-event RUL) – {NOW.strftime('%d %b %Y')}: "
                    f"{fmt_num(len(high))} to replace soon, {fmt_num(failed_n)} failed, {fmt_num(bat)} battery low"
@@ -669,6 +691,7 @@ def build(servers):
         f"{fmt_num(len(high))} meters score {HIGH_RISK_SCORE}+ and should be replaced before they fail.",
         f"{fmt_num(failed_n)} meters reported permanent hardware failure in the last {HEALTH_WINDOW_DAYS} days.",
         f"{fmt_num(bat)} meters raised a battery-low alarm; {fmt_num(overdue_battery)} are overdue by battery alarm."
+        + (f" {fmt_num(suppressed_accounts)} moved-out accounts were suppressed." if suppressed_accounts else ""),
     ]
     return rep
 

@@ -117,7 +117,7 @@ KPI_DETAIL_MAP = {
     "overdue replacement": ["overdue_install", "scored"],
     "overdue battery": ["overdue_battery", "battery"],
     "overdue_battery": ["overdue_battery", "battery"],
-    "scored": ["scored"],
+    "scored": ["scored", "all"],
     "meters scored": ["scored"],
     # ── A4 new — battery bands ──
     "warranty_opportunity": ["warranty_opportunity", "scored"],

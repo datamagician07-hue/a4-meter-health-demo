@@ -270,28 +270,40 @@ def _demo_warranty_end(install_date, model):
 
 def _load_accounts(es, msns):
     """Read InstallationDate, Status, MoveOutDate, RegionName, District, PremiseTypeEN, AccountClass
-    from `activeaccountupd-2026` keyed on `MeterNumber.keyword` = MSN. Returns {msn: {...}}."""
+    from `activeaccountupd-2026` keyed on `MeterNumber.keyword` = MSN."""
     if not msns:
         return {}
     out = {}
+    source_fields = [
+        "MeterNumber", "InstallationDate", "Status", "MoveOutDate",
+        "RegionName", "District", "PremiseTypeEN", "AccountClass", "AccountNumber"
+    ]
     for i in range(0, len(msns), ACCOUNTS_BATCH):
         part = [str(m) for m in msns[i:i + ACCOUNTS_BATCH]]
-        r = es.try_search(INDEX_ACCOUNTS, {
+        query = {
             "size": 0,
             "query": {"bool": {"filter": [{"terms": {ACCOUNTS_FIELD_METER: part}}]}},
-            "aggs": {"m": {"terms": {"field": ACCOUNTS_FIELD_METER, "size": len(part)},
-                           "aggs": {"top": {"top_hits": {"size": 1, "sort": [{"SyncDate": "desc"}],
-                                                          "_source": [
-                                                              "MeterNumber", "InstallationDate",
-                                                              "Status", "MoveOutDate",
-                                                              "RegionName", "District",
-                                                              "PremiseTypeEN", "AccountClass",
-                                                              "AccountNumber"
-                                                          ]}}}}}}})
+            "aggs": {
+                "m": {
+                    "terms": {"field": ACCOUNTS_FIELD_METER, "size": len(part)},
+                    "aggs": {
+                        "top": {
+                            "top_hits": {
+                                "size": 1,
+                                "sort": [{"SyncDate": "desc"}],
+                                "_source": source_fields
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        r = es.try_search(INDEX_ACCOUNTS, query)
         if r is None:
             break
         for b in buckets(agg(r, "m")):
-            src = (docs({"hits": (b.get("top") or {}).get("hits", {})}) or [{}])[0]
+            hits = (b.get("top") or {}).get("hits") or {}
+            src = (docs({"hits": hits}) or [{}])[0]
             if src:
                 out[str(b["key"])] = src
     return out

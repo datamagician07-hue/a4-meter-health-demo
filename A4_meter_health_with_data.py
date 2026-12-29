@@ -4,18 +4,18 @@ A4 · Meter Health & Replacement — LOGIC A (With Dates / Asset Life).
 Uses meter installation date, manufacturing date, expected life and warranty.
   · Primary replacement deadline = installation_date + expected_life_years
   · Warranty is a SEPARATE informational flag (not a replacement deadline)
-  · DEMO MODE: dates are deterministic placeholders (hash of USN+model, plus
-    DEMO_DATE_OVERRIDES for QA) until SAP is connected.
+  · Real installation date comes from `activeaccountupd-2026.InstallationDate` when present;
+    falls back to a deterministic demo hash (hash of USN+model, plus DEMO_DATE_OVERRIDES for QA).
+  · Account status (`Status` / `MoveOutDate`) from `activeaccountupd-2026` suppresses moved-out
+    accounts from the replacement list (shown in drill-downs, reported separately).
   · Flip DEMO_DATES = False and SAP_INSTALL_DATE_AVAILABLE = True when SAP lands.
 
 Six action bands: Overdue ≤0 · 0–30 · 30–90 · 90–180 · 180–365 · >1 year
-A4 → A6 signal contract (SIGNAL_SCHEMA_V1) emitted via rep.detail("signals")
-and written to the a4_meter_signals Elastic index (WRITE_SIGNALS_INDEX = True).
+A4 → A6 signal contract (SIGNAL_SCHEMA_V1) emitted via rep.detail("signals").
 """
 # ═══════════════════════════════ CONFIGURATION ═══════════════════════════════
 
 import hashlib
-import json
 
 # ── Identity ──
 AGENT_DIR = "A4_meter_health_with_data"
@@ -29,6 +29,16 @@ ALARM_SERVER_KEYWORDS = ("HES", "Water Alarm")
 INDEX_ALARM = "wm_alarm-*"
 INDEX_READS = "ami-wat-daily-readings"
 INDEX_AGG = "wmamiagg*"
+INDEX_ACCOUNTS = "activeaccountupd-2026"
+ACCOUNTS_FIELD_METER = "MeterNumber.keyword"
+ACCOUNTS_FIELD_STATUS = "Status.keyword"
+ACCOUNTS_FIELD_MOVEOUT = "MoveOutDate"
+ACCOUNTS_FIELD_INSTALL = "InstallationDate"
+ACCOUNTS_FIELD_REGION = "RegionName.keyword"
+ACCOUNTS_FIELD_DISTRICT = "District.keyword"
+ACCOUNTS_FIELD_PREMISE = "PremiseTypeEN.keyword"
+ACCOUNTS_FIELD_ACCTCLASS = "AccountClass.keyword"
+ACCOUNTS_BATCH = 500
 
 # ── Alarm classes ──
 ALARM_PHRASES = {
@@ -155,13 +165,13 @@ TIMELINE_BANDS = [
     (0,  "12+ weeks / monitor"),
 ]
 
-# Signal contract
+# Signal contract (now includes Account status)
 SIGNAL_SCHEMA_V1 = [
     "Meter (MSN)", "Risk", "Score", "Timeline (weeks)", "Timeline band", "Failed", "Battery low",
     "Brand", "Model", "Contract account", "Premise type", "Connection object",
-    "Lat", "Lon", "Age (years)", "Age basis", "Why",
+    "Lat", "Lon", "Age (years)", "Age basis", "Account status", "Why",
 ]
-WRITE_SIGNALS_INDEX = True
+WRITE_SIGNALS_INDEX = False
 SIGNALS_INDEX = "a4_meter_signals"
 SIGNALS_RUN_FIELD = "run_at"
 
@@ -169,22 +179,24 @@ FLOW = {
  "sources": [
   ["HES", "wm_alarm-*", "Water-meter alarms"],
   ["HES", "ami-wat-daily-readings", "Daily reads and read gaps per meter"],
-  ["HES", "wmamiagg*", "Installed meters per model"]
+  ["HES", "wmamiagg*", "Installed meters per model"],
+  ["HES", "activeaccountupd-2026", "Installation date, account status, move-out date, region"],
  ],
  "steps": [
   "Count meters with each health alarm in the last 7 days",
   "Score every alarmed meter: battery, temporary, temperature and air alarms, read gaps",
-  "Enrich: brand from USN, tamper/comms flags, installation date (demo hash or SAP)",
+  "Enrich: brand from USN, tamper/comms flags, installation date (active accounts / SAP / demo hash)",
+  "Suppress moved-out accounts from the replacement list (account status from active accounts)",
   "Compute installation-date timeline: install_date + expected life − NOW",
   "Compute battery-alarm timeline (secondary): first battery alarm + warning period",
   "Rank meters to replace before failure; forecast fleet demand",
-  "Emit A4 → A6 signal table and write it to a4_meter_signals"
+  "Emit A4 → A6 signal table (incl. Account status)"
  ],
  "outputs": [
   "Weekly replacement list email",
   "Dashboard KPIs, charts and drill-down lists",
   "Fleet replacement forecast",
-  "A4 → A6 signal feed (Elastic index a4_meter_signals)"
+  "A4 → A6 signal feed"
  ]
 }
 
@@ -256,10 +268,69 @@ def _demo_warranty_end(install_date, model):
     years = MODEL_WARRANTY_YEARS.get(model, DEFAULT_WARRANTY_YEARS)
     return install_date + timedelta(days=years * 365.25)
 
-def _enrich_dates(msn, meta, sap_es):
+def _load_accounts(es, msns):
+    """Read InstallationDate, Status, MoveOutDate, RegionName, District, PremiseTypeEN, AccountClass
+    from `activeaccountupd-2026` keyed on `MeterNumber.keyword` = MSN. Returns {msn: {...}}."""
+    if not msns:
+        return {}
+    out = {}
+    for i in range(0, len(msns), ACCOUNTS_BATCH):
+        part = [str(m) for m in msns[i:i + ACCOUNTS_BATCH]]
+        r = es.try_search(INDEX_ACCOUNTS, {
+            "size": 0,
+            "query": {"bool": {"filter": [{"terms": {ACCOUNTS_FIELD_METER: part}}]}},
+            "aggs": {"m": {"terms": {"field": ACCOUNTS_FIELD_METER, "size": len(part)},
+                           "aggs": {"top": {"top_hits": {"size": 1, "sort": [{"SyncDate": "desc"}],
+                                                          "_source": [
+                                                              "MeterNumber", "InstallationDate",
+                                                              "Status", "MoveOutDate",
+                                                              "RegionName", "District",
+                                                              "PremiseTypeEN", "AccountClass",
+                                                              "AccountNumber"
+                                                          ]}}}}}}})
+        if r is None:
+            break
+        for b in buckets(agg(r, "m")):
+            src = (docs({"hits": (b.get("top") or {}).get("hits", {})}) or [{}])[0]
+            if src:
+                out[str(b["key"])] = src
+    return out
+
+def _account_suppressed(acct):
+    """True when the account is moved-out / inactive — should be suppressed from replacement list."""
+    if not acct:
+        return False
+    st = str(acct.get("Status") or "").upper()
+    if st in ("INACTIVE", "DISCONNECTED", "CLOSED", "TERMINATED"):
+        return True
+    mo = parse_dt(acct.get("MoveOutDate"))
+    if mo and mo.year < 9000 and mo <= NOW:
+        return True
+    return False
+
+def _enrich_dates(msn, meta, sap_es, acct):
+    """Resolve install / manufacture / warranty dates.
+    Priority: active-account InstallationDate > SAP > deterministic demo hash."""
     model = str(meta.get("MaterialCode") or "")
     life_years = MODEL_EXPECTED_LIFE_YEARS.get(model, DEFAULT_EXPECTED_LIFE_YEARS)
+    warranty_years = MODEL_WARRANTY_YEARS.get(model, DEFAULT_WARRANTY_YEARS)
 
+    # 1. Real installation date from active accounts
+    if acct:
+        real_install = parse_dt(acct.get("InstallationDate"))
+        if real_install:
+            age_years = (NOW - real_install).days / 365.25
+            return {
+                "install_date": real_install,
+                "manufacture_date": real_install - timedelta(days=DEMO_MANUFACTURE_TO_INSTALL_DAYS),
+                "warranty_end": real_install + timedelta(days=warranty_years * 365.25),
+                "life_years": life_years,
+                "age_years": round(age_years, 2),
+                "age_ratio": round(age_years / life_years, 2),
+                "basis": "active account InstallationDate",
+            }
+
+    # 2. SAP path (inert until SAP connected)
     if not DEMO_DATES and SAP_INSTALL_DATE_AVAILABLE and sap_es is not None:
         sap_install = None
         if sap_install:
@@ -267,13 +338,14 @@ def _enrich_dates(msn, meta, sap_es):
             return {
                 "install_date": sap_install,
                 "manufacture_date": sap_install - timedelta(days=DEMO_MANUFACTURE_TO_INSTALL_DAYS),
-                "warranty_end": sap_install + timedelta(days=MODEL_WARRANTY_YEARS.get(model, DEFAULT_WARRANTY_YEARS) * 365.25),
+                "warranty_end": sap_install + timedelta(days=warranty_years * 365.25),
                 "life_years": life_years,
                 "age_years": round(age_years, 2),
                 "age_ratio": round(age_years / life_years, 2),
                 "basis": "SAP install date",
             }
 
+    # 3. Demo hash fallback
     usn = str(meta.get("USN") or "")
     install = _demo_install_date(msn, usn, model)
     age_years = (NOW - install).days / 365.25
@@ -373,43 +445,6 @@ def _extra_class_counts(bucket):
 def merge_meters(top, extra):
     seen = {str(b["key"]) for b in top}
     return top + [b for b in extra if str(b["key"]) not in seen]
-
-def _write_signals_index(es, sig_rows):
-    """Write A4 signal rows (SIGNAL_SCHEMA_V1 order) to SIGNALS_INDEX.
-
-    Maps the display column labels in SIGNAL_SCHEMA_V1 to lowercase field names
-    that A6's _load_a4_signals reads. Uses _id = MSN so re-runs overwrite cleanly."""
-    schema = SIGNAL_SCHEMA_V1
-    idx_map = {
-        "Meter (MSN)": "msn", "Risk": "risk", "Score": "score",
-        "Timeline (weeks)": "timeline", "Timeline band": "timeline_band",
-        "Failed": "failed", "Battery low": "battery_low",
-        "Brand": "brand", "Model": "model", "Contract account": "contract_account",
-        "Premise type": "premise_type", "Connection object": "connection_object",
-        "Lat": "lat", "Lon": "lon", "Age (years)": "age_years",
-        "Age basis": "age_basis", "Why": "why",
-    }
-    run_at = NOW.isoformat()
-    lines = []
-    for row in sig_rows:
-        doc = {}
-        for i, col in enumerate(schema):
-            key = idx_map.get(col, col.lower().replace(" ", "_"))
-            if i < len(row):
-                doc[key] = row[i]
-        doc["run_at"] = run_at
-        lines.append(json.dumps({"index": {"_index": SIGNALS_INDEX, "_id": str(doc.get("msn"))}}))
-        lines.append(json.dumps(doc))
-    es.put_index(SIGNALS_INDEX, {
-        "mappings": {"properties": {
-            "msn": {"type": "keyword"}, "risk": {"type": "keyword"}, "score": {"type": "integer"},
-            "timeline": {"type": "keyword"}, "timeline_band": {"type": "keyword"},
-            "failed": {"type": "keyword"}, "battery_low": {"type": "keyword"},
-            "brand": {"type": "keyword"}, "model": {"type": "keyword"},
-            "run_at": {"type": "date"},
-        }}
-    })
-    es.bulk("\n".join(lines) + "\n")
 
 def build(servers):
     rep = Report(AGENT_TITLE)
@@ -549,6 +584,15 @@ def build(servers):
                 if dt:
                     first_bat_90d[str(b["key"])] = dt
 
+    # ── Load active-account records (InstallationDate, Status, MoveOutDate, RegionName, etc.) ──
+    accounts = _load_accounts(es, ids)
+    if accounts:
+        decision("active accounts loaded",
+                 f"{len(accounts)} of {len(ids)} scored meters matched {INDEX_ACCOUNTS} by MeterNumber")
+    else:
+        rep.issue(f"{INDEX_ACCOUNTS} not readable or empty: Logic A falls back to demo installation dates; "
+                  f"account status filter is not applied.")
+
     ov = {b["key"]: b for b in buckets(agg(res.get("health overview") or {}, "cls"))}
     orows, chart = [], []
     for cls in ALARM_PHRASES:
@@ -564,6 +608,7 @@ def build(servers):
               drill={"Hardware failure": "failed"})
 
     scored = []
+    suppressed_accounts = 0
     for b in mb:
         counts = {c: int(x["doc_count"]) for c, x in ((x["key"], x) for x in buckets(b.get("cls")))}
         gap = gaps.get(str(b["key"]))
@@ -572,10 +617,17 @@ def build(servers):
         if suppressed(b["key"]) or suppressed(m.get("ContractAccount", "")):
             STATS["suppressed_rows"] += 1
             continue
+        acct = accounts.get(str(b["key"]))
+        if _account_suppressed(acct):
+            suppressed_accounts += 1
+            continue
         first_bat = parse_dt(((b.get("first_battery") or {}).get("t") or {}).get("value_as_string"))
         scored.append({"pts": pts, "msn": str(b["key"]), "meta": m, "why": why, "first_bat": first_bat,
                        "counts": counts, "alarms": int(b["doc_count"]), "gap": int(gap) if gap else 0,
-                       "_bucket": b})
+                       "acct": acct or {}, "_bucket": b})
+    if suppressed_accounts:
+        decision("moved-out accounts suppressed",
+                 f"{suppressed_accounts} alarmed meters had INACTIVE/DISCONNECTED status or past MoveOutDate and were excluded")
     scored.sort(key=lambda s: -s["pts"])
 
     sap_es = None
@@ -589,7 +641,7 @@ def build(servers):
 
     for s in scored:
         s["brand"] = _brand_from_usn(s["meta"].get("USN")) if ENRICHERS.get("brand_from_usn") else None
-        s["dates"] = _enrich_dates(s["msn"], s["meta"], sap_es)
+        s["dates"] = _enrich_dates(s["msn"], s["meta"], sap_es, s.get("acct") or {})
         s["install_rul"] = _install_based_rul(s["dates"])
         s["timeline"] = _timeline(s["pts"], s["dates"].get("age_ratio"))
         first_bat_eff = first_bat_90d.get(s["msn"], s["first_bat"])
@@ -601,13 +653,14 @@ def build(servers):
             s["why"].append(f"tamper ×{s['xcounts']['Tamper']}")
         if ENRICHERS.get("comms") and s["xcounts"].get("Comms"):
             s["why"].append(f"comms ×{s['xcounts']['Comms']}")
+        s["account_status"] = str(s.get("acct", {}).get("Status") or "—")
 
-    if DEMO_DATES:
+    if DEMO_DATES and not accounts:
         rep.issue(f"Demo mode is active (DEMO_DATES=True): installation dates are deterministic placeholders "
                   f"(hash of USN + model across 0–{DEMO_INSTALL_AGE_SPAN_YEARS} years). Set DEMO_DATES = False and "
                   f"SAP_INSTALL_DATE_AVAILABLE = True once SAP is connected.")
-    elif ENRICHERS.get("battery_life") and not SAP_INSTALL_DATE_AVAILABLE:
-        rep.issue("Battery age is not estimated: no SAP install date is available.")
+    elif ENRICHERS.get("battery_life") and not SAP_INSTALL_DATE_AVAILABLE and not accounts:
+        rep.issue("Battery age is not estimated: no active-account InstallationDate and no SAP install date.")
 
     high = [s for s in scored if s["pts"] >= HIGH_RISK_SCORE]
     medium = [s for s in scored if MEDIUM_RISK_SCORE <= s["pts"] < HIGH_RISK_SCORE]
@@ -629,17 +682,21 @@ def build(servers):
 
     def drow(s):
         m = s["meta"]
+        acct = s.get("acct") or {}
         return [s["msn"], _s(m.get("USN")), _s(m.get("ContractAccount")), _s(m.get("PremiseType")),
                 _s(m.get("MaterialCode")), s["brand"] or "—", s["pts"], band(s["pts"]),
                 s["timeline_band"], s["timeline"], s["dates"].get("age_years"),
                 s["dates"].get("age_ratio"), s["dates"].get("basis"),
                 "Y" if s["install_rul"].get("warranty_active") else "N",
+                s.get("account_status") or "—",
+                _s(acct.get("RegionName")), _s(acct.get("District")), _s(acct.get("PremiseTypeEN")),
                 "; ".join(s["why"]),
                 fmt_dt(s["first_bat_effective"], False) if s["first_bat_effective"] else None,
                 s["alarms"], s["gap"] or None, _s(m.get("AccountClassDesc")), _s(m.get("MaeterStatus"))]
 
     dcols = ["Meter (MSN)", "Module (USN)", "Contract account", "Premise type", "Model", "Brand", "Score", "Risk",
-             "Timeline band", "Score timeline", "Age (yr)", "Age ratio", "Basis", "Warranty active", "Why",
+             "Timeline band", "Score timeline", "Age (yr)", "Age ratio", "Basis", "Warranty active",
+             "Account status", "Region", "District (account)", "Premise (account)", "Why",
              "First battery alarm", f"Alarms ({HEALTH_WINDOW_DAYS} d)", "Days without a read",
              "Account class", "Meter status"]
 
@@ -732,19 +789,12 @@ def build(servers):
                 _s(s.get("brand")), _s(m.get("MaterialCode")), _s(m.get("ContractAccount")),
                 _s(m.get("PremiseType")), _s(m.get("ConnectionObject")),
                 ll[0] if ll else None, ll[1] if ll else None,
-                d.get("age_years"), d.get("basis"), "; ".join(s["why"])]
+                d.get("age_years"), d.get("basis"), s.get("account_status") or "—", "; ".join(s["why"])]
 
     sig_rows = [_signal_row(s) for s in scored]
     rep.detail("signals", "Meter signals for Field Visit Prioritiser (A4 → A6 contract v1)",
                SIGNAL_SCHEMA_V1, sig_rows,
                note="Versioned handoff to Agent 6. A6 applies its own dispatch rules.")
-
-    if WRITE_SIGNALS_INDEX and sig_rows:
-        try:
-            _write_signals_index(es, sig_rows)
-            decision("signals index", f"wrote {len(sig_rows)} signal rows to {SIGNALS_INDEX}")
-        except Exception as e:
-            rep.issue(f"Could not write signals to {SIGNALS_INDEX}: {type(e).__name__}: {str(e)[:160]}")
 
     bat = int(sub(ov.get("Battery low") or {}, "m", 0) or 0) if ov.get("Battery low") else 0
     overdue_battery = sum(1 for s in bat_meters if s["rul"]["days"] is not None and s["rul"]["days"] <= 0)
@@ -770,7 +820,7 @@ def build(servers):
         "hardware_failures": failed_n, "battery_low_meters": bat,
         "overdue_install_date": overdue_install, "overdue_battery_replacements": overdue_battery,
         "meters_scored": len(scored), "signals_emitted": len(sig_rows),
-        "signals_index_written": len(sig_rows) if WRITE_SIGNALS_INDEX else 0,
+        "accounts_loaded": len(accounts), "moved_out_suppressed": suppressed_accounts,
     })
     rep.subject = (f"Meter health (asset life) – {NOW.strftime('%d %b %Y')}: {fmt_num(len(high))} to replace soon, "
                    f"{fmt_num(failed_n)} failed, {fmt_num(bat)} battery low"
@@ -783,6 +833,7 @@ def build(servers):
         f"{fmt_num(failed_n)} meters reported permanent hardware failure in the last {HEALTH_WINDOW_DAYS} days.",
         f"{fmt_num(bat)} meters raised a battery-low alarm; {fmt_num(overdue_install)} are overdue by installation date, "
         f"{fmt_num(overdue_battery)} by battery alarm."
+        + (f" {fmt_num(suppressed_accounts)} moved-out accounts were suppressed." if suppressed_accounts else ""),
     ]
     return rep
 

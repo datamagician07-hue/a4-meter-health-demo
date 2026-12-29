@@ -1,7 +1,7 @@
 """
 A5 · Reverse-Flow Revenue Assurance — Code-mode agent.
 
-Ranks premises with reverse-flow alarms by the water volume at risk and sends each to the right fix.
+Ranks premises with reverse-flow alarms by the water volume at risk and sends each to the right fix. 
 Every meter with REVERSE FLOW alarms in the last 90 days is first classified by account status
 (from `activeaccountupd-2026`), then by cause, then by scenario.
 

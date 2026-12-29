@@ -115,20 +115,18 @@ KPI_DETAIL_MAP = {
     "overdue battery": ["battery", "scored"],
     "scored": ["scored"],
     "meters scored": ["scored"],
-    # ── A5 keys ──
+    # ── A5 keys — new business-friendly labels ──
+    "confirmed violation": ["violation", "all"],
+    "violation": ["violation", "all"],
+    "inspection / replacement logged": ["inspection_logged", "all"],
+    "inspection logged": ["inspection_logged", "all"],
+    "total violation amount": ["all"],
+    "violation amount": ["violation", "all"],
     "active with reverse flow": ["active", "all"],
     "inactive / moved-out": ["inactive", "all"],
-    "violation_z9": ["violation_z9", "all"],
-    "violation (z9)": ["violation_z9", "all"],
-    "inspection_zm": ["inspection_zm", "all"],
-    "inspection / replacement (zm)": ["inspection_zm", "all"],
-    "total_aed": ["all"],
-    "total violation amount": ["all"],
-    "violation_aed": ["violation_z9", "all"],
-    "violation (z9) amount": ["violation_z9", "all"],
-    "m3": ["all"],
     "est. m³/month at risk": ["all"],
     "m³/month at risk": ["all"],
+    "meters scored": ["all", "scored"],   # A5 uses `all` — A4 uses `scored`
     # ── A6 keys ──
     "visits": ["visits"],
     "visits today": ["visits"],
@@ -148,15 +146,14 @@ def _find_detail(rep, key):
 
 def kpi_detail_rows(rep, kpi_key, kpi_label):
     lbl = f"{kpi_key} {kpi_label}".lower()
-    candidates = []
+    # Try every pattern — return the first that finds a real drill-down
     for pattern, keys in KPI_DETAIL_MAP.items():
-        if pattern in lbl:
-            candidates.extend(keys)
-            break
-    for k in candidates:
-        det = _find_detail(rep, k)
-        if det and det.get("rows"):
-            return det["columns"], det["rows"], k
+        if pattern not in lbl:
+            continue
+        for k in keys:
+            det = _find_detail(rep, k)
+            if det and det.get("rows"):
+                return det["columns"], det["rows"], k
     return [], [], None
 
 # ═══════════════════════════════════════════════════════════════════════════

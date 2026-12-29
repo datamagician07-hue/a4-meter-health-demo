@@ -77,7 +77,7 @@ def kpi_color(label: str) -> str:
     if any(w in l for w in ("medium-risk", "medium risk", "warranty expired",
                             "battery 20–40", "battery > 20",
                             "inspection / replacement", "inspection logged",
-                            "visits today", "visit rate")):
+                            "visits today", "visit rate", "under zm inspection")):
         return "#F9A825"
     # Green — informational / healthy
     if any(w in l for w in ("battery > 40", "inactive", "moved-out", "scored", "meters scored",
@@ -120,8 +120,8 @@ KPI_DETAIL_MAP = {
     "overdue replacement": ["overdue_install", "scored"],
     "overdue battery": ["overdue_battery", "battery"],
     "overdue_battery": ["overdue_battery", "battery"],
-    "scored": ["scored", "all"],           # A4 uses scored; A5 uses all
-    "meters scored": ["scored", "all"],    # same
+    "scored": ["scored", "all"],
+    "meters scored": ["scored", "all"],
     # ── A4 new ──
     "warranty_opportunity": ["warranty_opportunity", "scored"],
     "warranty opportunity": ["warranty_opportunity", "scored"],
@@ -167,6 +167,10 @@ KPI_DETAIL_MAP = {
     "visit rate %": ["visits"],
     "visit rate": ["visits"],
     "visits per 1,000": ["visits"],
+    # ── A6 new — ZM active suppression ──
+    "under zm inspection": ["zm_suppressed"],
+    "zm_suppressed": ["zm_suppressed"],
+    "zm inspection": ["zm_suppressed"],
 }
 
 def _find_detail(rep, key):
@@ -254,6 +258,8 @@ def _reorder_kpis(kpis):
             return 8
         if "visit_rate" in key or "visit rate" in lbl:
             return 9
+        if "zm_suppressed" in key or "under zm inspection" in lbl:
+            return 4
         return 10
     return sorted(kpis, key=rank)
 

@@ -135,6 +135,9 @@ FLOW = {
 }
 
 # ==LOGIC==
+def _s(v):
+    """Return value as string, or None if empty/None."""
+    return None if v in (None, "") else str(v)
 
 def _weights() -> dict:
     return {"Burst pipe": WEIGHT_BURST, "Overflow": WEIGHT_OVERFLOW, "Tampering": WEIGHT_TAMPER,

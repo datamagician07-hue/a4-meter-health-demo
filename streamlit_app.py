@@ -8,13 +8,13 @@ import pandas as pd
 ES_URL = os.environ.get("ES_URL", "")
 API_KEY = os.environ.get("API_KEY", "")
 
-st.set_page_config(page_title="A4/A6 · Meter Health & Field Visits — Demo", layout="wide")
+st.set_page_config(page_title="A4/A5/A6 · Meter Health, Reverse-Flow & Field Visits — Demo", layout="wide")
 
 if not ES_URL or not API_KEY:
     st.error("Missing ES_URL or API_KEY environment variables. Add them in Render → Environment.")
     st.stop()
 
-# ── Sidebar: which logic to run ──
+# ── Sidebar: which agent/logic to run ──
 AGENT_FILES = {
     "A4 — Logic A (With Dates / Asset Life)": "A4_meter_health_with_data.py",
     "A4 — Logic B (Alarm-Event RUL / No Dates)": "A4_meter_health_without_data.py",
@@ -33,7 +33,7 @@ for name in dir(core_stub):
     if not name.startswith("_"):
         setattr(sys.modules[__name__], name, getattr(core_stub, name))
 
-# ── Load the chosen agent module ──
+# ── Load the chosen module ──
 spec = importlib.util.spec_from_file_location("agent", os.path.join(os.path.dirname(__file__), AGENT_FILE))
 agent_mod = importlib.util.module_from_spec(spec)
 for name in dir(core_stub):
@@ -41,10 +41,11 @@ for name in dir(core_stub):
         setattr(agent_mod, name, getattr(core_stub, name))
 spec.loader.exec_module(agent_mod)
 
-# ── Build servers list and call build() ──
+# ── Build servers list ──
 server = core_stub.ElasticCloudServer(name="Elastic Search - HES", url=ES_URL, api_key=API_KEY)
 servers = [server]
 
+# ── Call build(servers) ──
 with st.spinner(f"Running {AGENT_FILE} build(servers)…"):
     try:
         report = agent_mod.build(servers)
@@ -56,44 +57,33 @@ with st.spinner(f"Running {AGENT_FILE} build(servers)…"):
 st.success(f"build() completed — rendering the Report for {choice}.")
 
 # ═══════════════════════════════════════════════════════════════════════════
-# COLOR HIERARCHY: red > orange > yellow > green
+# COLOR HIERARCHY
+#   Red    = Highest priority (Overdue, Failed, Violation Z9, AED)
+#   Orange = High priority    (High-risk, Battery-low, Active with reverse flow)
+#   Yellow = Medium priority  (Medium-risk, Inspection ZM)
+#   Green  = Low / Safe       (Inactive / moved-out, Meters scored)
 # ═══════════════════════════════════════════════════════════════════════════
 
 def kpi_color(label: str) -> str:
     l = label.lower()
-    # Highest priority → red
-    if any(w in l for w in ("overdue", "hardware failure", "hardware failures", "failed")):
-        return "#C62828"
-    # "no visit" is a good/safe metric — check BEFORE generic "visit"
-    if "no visit" in l:
-        return "#2E7D32"
-    # High priority → orange
-    if "high-risk" in l or "high risk" in l or "battery-low" in l or "battery low" in l:
-        return "#E65100"
-    if "burst" in l or "overflow" in l:
-        return "#E65100"
-    # Medium / watch → yellow
-    if "medium-risk" in l or "medium risk" in l:
-        return "#F9A825"
-    if "needing a visit" in l:
-        return "#F9A825"
-    # Informational / coverage → green
-    if "scored" in l:
-        return "#2E7D32"
-    if "alarmed" in l:
-        return "#37474F"
+    if any(w in l for w in ("overdue", "hardware failure", "hardware failures", "failed",
+                            "violation", "total violation", "violation (z9)", "violation (z9) amount")):
+        return "#C62828"     # Red — highest priority
+    if any(w in l for w in ("high-risk", "high risk", "battery-low", "battery low",
+                            "active with reverse flow", "active")):
+        return "#E65100"     # Orange — high priority
+    if any(w in l for w in ("medium-risk", "medium risk",
+                            "inspection / replacement", "inspection", "zm")):
+        return "#F9A825"     # Yellow — medium priority
+    if any(w in l for w in ("inactive", "moved-out", "scored", "meters scored",
+                            "est. m³/month", "est. m3/month", "m³/month at risk")):
+        return "#2E7D32"     # Green — informational / safe
     return "#37474F"
 
-
-def kpi_card(label, value, unit=None):
+def kpi_card(label, value):
     color = kpi_color(label)
     try:
-        if isinstance(value, (int, float)):
-            val = f"{int(value):,}" if float(value).is_integer() else f"{value:,.1f}"
-            if unit:
-                val = f"{val}{unit}"
-        else:
-            val = str(value)
+        val = f"{int(value):,}" if isinstance(value, (int, float)) else str(value)
     except (ValueError, TypeError):
         val = str(value)
     return f"""
@@ -106,7 +96,7 @@ def kpi_card(label, value, unit=None):
     """
 
 # ═══════════════════════════════════════════════════════════════════════════
-# KPI → drill-down mapping (for the "View list" expander + CSV)
+# KPI → drill-down mapping (for "View list" + CSV)
 # ═══════════════════════════════════════════════════════════════════════════
 
 KPI_DETAIL_MAP = {
@@ -126,9 +116,7 @@ KPI_DETAIL_MAP = {
     "scored": ["scored"],
     "meters scored": ["scored"],
     # ── A5 keys ──
-    "active": ["active", "all"],
     "active with reverse flow": ["active", "all"],
-    "inactive": ["inactive", "all"],
     "inactive / moved-out": ["inactive", "all"],
     "violation_z9": ["violation_z9", "all"],
     "violation (z9)": ["violation_z9", "all"],
@@ -208,6 +196,19 @@ def _reorder_kpis(kpis):
             return 5
         if "scored" in key or "scored" in lbl:
             return 6
+        # A5 ordering — put violation first, then active/inactive
+        if "violation_z9" in key or "violation" in lbl:
+            return 0.5
+        if "inspection" in key or "zm" in lbl:
+            return 2.5
+        if "total_aed" in key or "amount" in lbl:
+            return 3.5
+        if "m3" in key or "m³" in lbl:
+            return 4.5
+        if "active" in key:
+            return 1.5
+        if "inactive" in key:
+            return 2.0
         return 7
     return sorted(kpis, key=rank)
 
@@ -218,7 +219,7 @@ if report.kpis:
     cols = st.columns(n)
     for i, k in enumerate(ordered):
         with cols[i % n]:
-            st.markdown(kpi_card(k["label"], k["value"], k.get("unit")), unsafe_allow_html=True)
+            st.markdown(kpi_card(k["label"], k["value"]), unsafe_allow_html=True)
             cols_data, rows_data, src_key = kpi_detail_rows(report, k.get("key", ""), k.get("label", ""))
             if rows_data:
                 with st.expander(f"View list ({len(rows_data)})", expanded=False):
@@ -228,7 +229,7 @@ if report.kpis:
                     st.download_button(
                         label="Download CSV",
                         data=csv,
-                        file_name=f"{src_key or k.get('key','kpi')}.csv",
+                        file_name=f"export_{src_key or k.get('key','kpi')}.csv",
                         mime="text/csv",
                         key=f"dl_{k.get('key','kpi')}",
                     )
@@ -281,18 +282,21 @@ if report.details:
             try:
                 df = pd.DataFrame(det["rows"], columns=det["columns"])
                 styled = df.style
-                risk_cols = [c for c in df.columns if c.lower() in ("risk", "timeline band", "failed", "battery low")]
+                risk_cols = [c for c in df.columns if c.lower() in (
+                    "risk", "timeline band", "failed", "battery low",
+                    "account status", "cause", "z9 violation", "zm inspection",
+                )]
                 if risk_cols:
                     def color_cell(v):
                         t = str(v).lower().strip()
-                        if t == "high" or t == "y" or "overdue" in t:
+                        if t == "high" or t == "y" or "overdue" in t or "violation" in t or "possible tampering" in t:
                             return "background-color: #FFEBEE; color: #C62828; font-weight: 600;"
-                        if t == "medium" or "0–30" in t or "30–90" in t:
+                        if t == "medium" or "0–30" in t or "30–90" in t or "inspection" in t:
                             return "background-color: #FFF3E0; color: #E65100;"
-                        if t == "low":
-                            return "background-color: #E8F5E9; color: #2E7D32;"
-                        if "180–365" in t or "90–180" in t or "> 1 year" in t:
+                        if t == "low" or "missing nrv" in t:
                             return "background-color: #FFFDE7; color: #F57F17;"
+                        if t == "inactive" or "moved" in t:
+                            return "background-color: #E8F5E9; color: #2E7D32;"
                         return ""
                     styled = styled.map(color_cell, subset=risk_cols)
                 st.dataframe(styled, width="stretch")

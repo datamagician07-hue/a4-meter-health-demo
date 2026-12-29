@@ -6,15 +6,15 @@ Every meter with REVERSE FLOW alarms in the last 90 days is first classified by 
 (from `activeaccountupd-2026`), then by cause, then by scenario.
 
 ACCOUNT-STATUS FIRST FILTER (MoM 1.2 + business rules):
-  · ACTIVE  → Possible tampering (violation QMART=Z9) or Missing NRV
-  · INACTIVE → consumption check, possible tampering (Z9), leakage present or not
+  · ACTIVE  → Violation (SAP-confirmed), Possible tampering, or Possible Missing NRV
+  · INACTIVE → consumption check, Possible tampering, leakage, closed-valve artefact
 
-VIOLATION (QMART=Z9) and METER INSPECTION/REPLACEMENT (QMART=ZM) from
-`sap-qa-crm-viqmel-notifications` are joined by contract account (`ZZCONACNO`).
-Violation amount (AED) is calculated from m³ at risk × tariff and surfaced as a KPI.
+SAP notifications provide confirmed Violation and Inspection/replacement flags — joined by
+contract account (`ZZCONACNO`). The SAP code is used internally; the business dashboard shows
+plain-language labels ("Violation", "Inspection / replacement logged").
 
+Violation amount (AED) is calculated from m³ at risk × premise-type tariff.
 Volume at risk is reported for four windows: last 30 days, last 14 days, last 7 days and yesterday.
-Each window shows the ACTUAL volume lost in that window (daily drop × days in window), not a 30-day projection.
 """
 AGENT_DIR = "A5_reverse_flow_revenue"
 AGENT_TITLE = "Reverse-Flow Revenue Assurance"
@@ -25,19 +25,19 @@ LLM_MODEL = "dgx-instruct-strict"
 SERVER_KEYWORDS = ("HES",)
 ALARM_SERVER_KEYWORDS = ("HES", "Water Alarm")
 INDEX_ALARM = "wm_alarm-*"
-INDEX_READS = "ami_tra-2026"          # explicit index name (ami_tra-* wildcard may not expand on Serverless)
+INDEX_READS = "ami_tra-2026"
 INDEX_ACCOUNTS = "activeaccountupd-2026"
 INDEX_NOTIF = "sap-qa-crm-viqmel-notifications"
 
-# ── Reads index field names (DeviceID is keyword directly, no .keyword) ──
+# ── Reads index field names ──
 F_READ_METER = "DeviceID"
 F_READ_AT = "valdt"
 F_READ_VALUE = "Amount"
 READS_BATCH = 40
 MIN_READ_SPAN_DAYS = 7
 
-# ── Account-status lookup (activeaccountupd-2026) ──
-ACC_FIELD_METER = "MeterNumber"        # keyword directly — no .keyword
+# ── Account-status lookup ──
+ACC_FIELD_METER = "MeterNumber"
 ACC_FIELD_ACCT = "AccountNumber"
 ACC_FIELD_STATUS = "Status"
 ACC_FIELD_MOVEOUT = "MoveOutDate"
@@ -47,15 +47,15 @@ ACC_FIELD_PREMISE = "PremiseTypeEN"
 ACC_FIELD_CLASS = "AccountClass"
 ACC_BATCH = 500
 
-# ── SAP notification lookup ──
+# ── SAP notification lookup (internal use only — not shown on dashboard) ──
 SAP_NOTIF_ENABLED = True
 SAP_FIELD_ACCT = "ZZCONACNO.keyword"
 SAP_FIELD_QMART = "QMART.keyword"
 SAP_FIELD_QMCOD = "QMCOD.keyword"
 SAP_FIELD_STATUS = "NOTIFSTAT.keyword"
 SAP_FIELD_CREATED = "ERDAT"
-SAP_QMART_VIOLATION = "Z9"
-SAP_QMART_INSPECTION = "ZM"
+SAP_QMART_VIOLATION = "Z9"           # internal — violation (do not display code)
+SAP_QMART_INSPECTION = "ZM"          # internal — inspection/replacement (do not display code)
 SAP_BATCH = 500
 
 # ── Alarm classes ──
@@ -85,20 +85,19 @@ USN_FIELD = "USN"
 MFG_PREFIX_LEN = 3
 BREAKDOWN_TOP = 8
 
-HOUR_BUCKET_DAYS = 30
-HOUR_FLAT_RATIO = 1.2
-HOUR_TOP_N = 3
-
 CONSUMPTION_ZERO_M3 = 0.02
 CONSUMPTION_FLAT_M3 = 0.10
 CONSUMPTION_HIGH_MULT = 1.3
+CONSUMPTION_NORMAL_MIN_M3 = 0.5    # threshold for "consumption detected on inactive account"
 
-# ── Classification enums ──
-CAUSE_NRV = "Missing NRV"
+# ── Business-facing cause labels (no SAP codes shown) ──
+CAUSE_NRV = "Possible Missing NRV"
 CAUSE_TAMPER = "Possible tampering"
-CAUSE_VIOLATION = "Violation (Z9)"
-CAUSE_LEAK_INACTIVE = "Leakage (inactive)"
-CAUSE_INSPECTION = "Inspection / replacement (ZM)"
+CAUSE_VIOLATION = "Violation"
+CAUSE_LEAK_INACTIVE = "Inactive — leakage present"
+CAUSE_INSPECTION = "Inspection / replacement logged"
+CAUSE_INACTIVE_CONSUMPTION = "Inactive — consumption detected"
+CAUSE_INACTIVE_CLOSED_VALVE = "Inactive — closed valve artefact"
 
 ACCT_ACTIVE = "Active"
 ACCT_INACTIVE = "Inactive"
@@ -110,7 +109,8 @@ ACT_NORMAL = "Normal"
 ACT_HIGH = "High"
 ACT_UNKNOWN = "Unknown"
 
-SCEN_MOVED_OUT = "Moved-out with reverse flow"
+SCEN_MOVED_OUT = "Moved-out — closed valve artefact"
+SCEN_MOVED_OUT_REVIEW = "Moved-out — consumption detected (review)"
 SCEN_ACTIVE = "Active with reverse flow"
 SCEN_UNKNOWN = "Unknown"
 
@@ -119,13 +119,13 @@ FLOW = {
   ["HES", "wm_alarm-*", "Reverse-flow, tampering, leakage alarms"],
   ["HES", "ami_tra-2026", "Register reads: consumption and location per meter"],
   ["HES", "activeaccountupd-2026", "Account status (Active/Inactive), move-out date, region, district"],
-  ["SAP", "sap-qa-crm-viqmel-notifications", "Violation (QMART=Z9) and inspection/replacement (QMART=ZM)"],
+  ["SAP", "sap-qa-crm-viqmel-notifications", "Confirmed violation and inspection/replacement notifications"],
  ],
  "steps": [
   "Find every meter with reverse-flow alarms in the last 90 days",
   "Classify account status: Active vs Inactive (from activeaccountupd-2026)",
-  "Active: Possible tampering (QMART=Z9 violation) or Missing NRV",
-  "Inactive: check consumption, possible tampering (Z9), leakage present or not",
+  "Active: Violation (SAP-confirmed), Possible tampering, or Possible Missing NRV",
+  "Inactive: consumption check, possible tampering, leakage, closed-valve artefact",
   "Estimate volume at risk and violation amount (AED) from the drop in daily consumption",
   "Rank premises by violation amount / volume at risk with the action for each",
  ],
@@ -143,8 +143,10 @@ CLASS_ACTION = {
     CAUSE_NRV: "Install NRV",
     CAUSE_TAMPER: "Revenue Protection inspection",
     CAUSE_VIOLATION: "Revenue Protection violation follow-up",
-    CAUSE_LEAK_INACTIVE: "Premise note — closed valve / leakage, no inspection",
     CAUSE_INSPECTION: "Meter inspection / replacement already logged",
+    CAUSE_LEAK_INACTIVE: "Premise note — closed valve / leakage, no inspection",
+    CAUSE_INACTIVE_CONSUMPTION: "Verify disconnect — possible unauthorized consumption",
+    CAUSE_INACTIVE_CLOSED_VALVE: "Premise note — closed valve / likely artefact, no visit",
 }
 
 def _phrases(field, phrases):
@@ -192,8 +194,6 @@ def _day(bucket):
         return dt.astimezone(TZ).date() if dt else None
 
 def _load_accounts(es, msns):
-    """Read Status, MoveOutDate, RegionName, District, PremiseTypeEN, AccountClass from
-    activeaccountupd-2026 keyed on MeterNumber = MSN."""
     if not msns:
         return {}
     out = {}
@@ -224,8 +224,6 @@ def _load_accounts(es, msns):
     return out
 
 def _load_sap_notifs(es, accounts):
-    """Read SAP notifications for the given contract accounts.
-    Case-insensitive QMART filter (Z9 / ZM with both cases)."""
     if not accounts or not SAP_NOTIF_ENABLED:
         return {}
     out = {}
@@ -241,24 +239,19 @@ def _load_sap_notifs(es, accounts):
                     "terms": {"field": SAP_FIELD_ACCT, "size": len(part)},
                     "aggs": {
                         "z9": {"filter": {"bool": {"should": [
-                            {"term": {SAP_FIELD_QMART: "Z9"}},
-                            {"term": {SAP_FIELD_QMART: "z9"}},
-                            {"match_phrase": {"QMART": "Z9"}},
-                            {"match_phrase": {"QMART": "z9"}},
+                            {"term": {SAP_FIELD_QMART: SAP_QMART_VIOLATION}},
+                            {"term": {SAP_FIELD_QMART: SAP_QMART_VIOLATION.lower()}},
+                            {"match_phrase": {"QMART": SAP_QMART_VIOLATION}},
+                            {"match_phrase": {"QMART": SAP_QMART_VIOLATION.lower()}},
                         ]}}},
                         "zm": {"filter": {"bool": {"should": [
-                            {"term": {SAP_FIELD_QMART: "ZM"}},
-                            {"term": {SAP_FIELD_QMART: "zm"}},
-                            {"match_phrase": {"QMART": "ZM"}},
-                            {"match_phrase": {"QMART": "zm"}},
+                            {"term": {SAP_FIELD_QMART: SAP_QMART_INSPECTION}},
+                            {"term": {SAP_FIELD_QMART: SAP_QMART_INSPECTION.lower()}},
+                            {"match_phrase": {"QMART": SAP_QMART_INSPECTION}},
+                            {"match_phrase": {"QMART": SAP_QMART_INSPECTION.lower()}},
                         ]}}},
                         "open": {"filter": {"term": {"is_open": True}}},
                         "done": {"filter": {"term": {"is_completed": True}}},
-                        "top": {"top_hits": {"size": 5, "sort": [{SAP_FIELD_CREATED: "desc"}],
-                                             "_source": ["QMNUM", "QMART", "QMTXT", "QMCOD",
-                                                         "CODINGCODE_TEXT", "ERDAT", "AUSVN",
-                                                         "NOTIFSTAT", "Resolution-days",
-                                                         "is_completed", "is_open", "ZZCONACNO"]}}
                     }
                 }
             }
@@ -272,7 +265,6 @@ def _load_sap_notifs(es, accounts):
                 "inspection": int(sub(b, "zm", 0) or 0),
                 "open": int(sub(b, "open", 0) or 0),
                 "done": int(sub(b, "done", 0) or 0),
-                "notifs": docs({"hits": (b.get("top") or {}).get("hits", {})}),
             }
     return out
 
@@ -300,21 +292,43 @@ def _consumption_activity(before, after):
         return ACT_HIGH
     return ACT_NORMAL
 
-def _classify(acct_status, tamper, drop_pct, leakage, sap):
+def _classify(acct_status, tamper, drop_pct, leakage, sap, activity=None):
+    """Option A — full inactive branch. Business-facing cause label."""
     z9 = bool(sap and sap.get("violation"))
     zm = bool(sap and sap.get("inspection"))
-    if z9 or tamper or (drop_pct is not None and drop_pct >= TAMPER_DROP_PCT):
-        return CAUSE_VIOLATION if z9 else CAUSE_TAMPER
+
+    # 1. SAP-confirmed violation — highest priority, any account status
+    if z9:
+        return CAUSE_VIOLATION
+    # 2. Tampering alarm or consumption drop ≥60%
+    if tamper or (drop_pct is not None and drop_pct >= TAMPER_DROP_PCT):
+        return CAUSE_TAMPER
+    # 3. SAP-confirmed inspection/replacement already logged
     if zm:
         return CAUSE_INSPECTION
-    if acct_status == ACCT_INACTIVE and leakage:
-        return CAUSE_LEAK_INACTIVE
+
+    # 4. INACTIVE-specific rules
+    if acct_status == ACCT_INACTIVE:
+        # 4a. Inactive but still consuming — possible unauthorized use
+        if activity in (ACT_NORMAL, ACT_HIGH):
+            return CAUSE_INACTIVE_CONSUMPTION
+        # 4b. Inactive + leakage present
+        if leakage:
+            return CAUSE_LEAK_INACTIVE
+        # 4c. Inactive + reverse flow but no other signals → closed-valve artefact
+        return CAUSE_INACTIVE_CLOSED_VALVE
+
+    # 5. ACTIVE account with reverse flow → Possible Missing NRV
     return CAUSE_NRV
 
-def _scenario(acct_status, activity):
-    if acct_status == ACCT_INACTIVE or activity in (ACT_ZERO, ACT_FLAT):
+def _scenario(acct_status, activity, cause):
+    if acct_status == ACCT_INACTIVE:
+        if cause == CAUSE_INACTIVE_CONSUMPTION:
+            return SCEN_MOVED_OUT_REVIEW
         return SCEN_MOVED_OUT
     if acct_status == ACCT_ACTIVE:
+        if activity in (ACT_ZERO, ACT_FLAT):
+            return SCEN_MOVED_OUT
         return SCEN_ACTIVE
     return SCEN_UNKNOWN
 
@@ -450,14 +464,12 @@ def build(servers):
         matched = len(set(drops) & set(ids))
         decision("consumption joined", f"{matched} of {len(ids)} reverse-flow meters have consumption from {INDEX_READS}")
 
-    # Account status
     accounts = _load_accounts(es, ids)
     if accounts:
         decision("active accounts loaded", f"{len(accounts)} of {len(ids)} reverse-flow meters matched {INDEX_ACCOUNTS}")
     else:
         rep.issue(f"{INDEX_ACCOUNTS} not readable or empty: account status classification is not applied.")
 
-    # SAP notifications
     contract_accounts = list({str(_s(_meta(b).get("ContractAccount"))) for b in mb if _meta(b).get("ContractAccount")})
     sap_notifs = _load_sap_notifs(es, contract_accounts)
     if sap_notifs:
@@ -465,7 +477,7 @@ def build(servers):
         zmn = sum(1 for v in sap_notifs.values() if v.get("inspection"))
         decision("sap notifications loaded",
                  f"{len(sap_notifs)} of {len(contract_accounts)} reverse-flow contract accounts have SAP notifications "
-                 f"(Z9: {z9n}, ZM: {zmn})")
+                 f"(violation: {z9n}, inspection: {zmn})")
     elif SAP_NOTIF_ENABLED:
         rep.issue(f"{INDEX_NOTIF} not readable or no notifications for reverse-flow accounts.")
 
@@ -489,8 +501,8 @@ def build(servers):
         m3_month = max(0.0, (bef - aft) * 30) if bef is not None and aft is not None else None
 
         activity = _consumption_activity(bef, aft)
-        cause = _classify(acct_status, k in tampered, drop_pct, k in leaked, sap)
-        scen = _scenario(acct_status, activity)
+        cause = _classify(acct_status, k in tampered, drop_pct, k in leaked, sap, activity)
+        scen = _scenario(acct_status, activity, cause)
         aed = _violation_amount(m3_month, m)
         lc = locs.get(k) or {}
 
@@ -506,8 +518,6 @@ def build(servers):
             "account_status": acct_status, "activity": activity, "scenario": scen,
             "sap_violation": bool(sap and sap.get("violation")),
             "sap_inspection": bool(sap and sap.get("inspection")),
-            "sap_open": int((sap or {}).get("open", 0)),
-            "sap_completed": int((sap or {}).get("done", 0)),
             "account_number": ca,
             "region": _s(acct.get("RegionName")),
             "premise_account": _s(acct.get("PremiseTypeEN")),
@@ -518,93 +528,103 @@ def build(servers):
     by_cause = {}
     for r in rows:
         by_cause.setdefault(r["class"], []).append(r)
-    by_scen = {s: [r for r in rows if r["scenario"] == s] for s in (SCEN_ACTIVE, SCEN_MOVED_OUT, SCEN_UNKNOWN)}
+    by_scen = {}
+    for s in (SCEN_ACTIVE, SCEN_MOVED_OUT, SCEN_MOVED_OUT_REVIEW, SCEN_UNKNOWN):
+        by_scen[s] = [r for r in rows if r["scenario"] == s]
     total_aed = sum(r["aed"] or 0 for r in rows)
     total_m3 = sum(r["m3"] or 0 for r in rows)
     violation_meters = [r for r in rows if r["sap_violation"]]
     violation_aed = sum(r["aed"] or 0 for r in violation_meters)
 
-    # Section 1 — account status
+    # ── Section 1 — account status ──
     arows = [[a, fmt_num(len(v)), fmt_num(sum(r["m3"] or 0 for r in v)),
               fmt_num(sum(r["aed"] or 0 for r in v)), fmt_num(sum(1 for r in v if r["sap_violation"]))]
              for a, v in by_acct.items() if v]
     rep.section("1. Reverse flow by account status (first filter)",
-                md_table(["Account status", "Meters", "Est. m³/month at risk", "Est. violation AED", "With Z9 violation"],
-                         arows))
+                md_table(["Account status", "Meters", "Est. m³/month at risk", "Est. violation AED",
+                          "With confirmed violation"], arows))
     rep.chart("Meters by account status", "bar", [(a, len(v)) for a, v in by_acct.items() if v], y="Meters")
 
-    # Section 2 — cause
+    # ── Section 2 — cause (business-facing labels, no SAP codes) ──
     crows = [[c, fmt_num(len(v)), fmt_num(sum(r["alarms"] for r in v)),
               fmt_num(sum(r["m3"] or 0 for r in v)), fmt_num(sum(r["aed"] or 0 for r in v)),
               CLASS_ACTION.get(c, "—")] for c, v in by_cause.items()]
     rep.section(f"2. Reverse flow by cause — {WINDOW_DAYS} days to {fmt_dt(latest, False)}",
                 md_table(["Cause", "Meters", "Alarms", "Est. m³/month", "Est. violation AED", "Action"], crows)
-                + f"\n\n_Active: possible tampering (Z9) or missing NRV. Inactive: consumption check, possible "
-                  f"tampering (Z9), leakage present or not. Violation amount is m³ at risk × premise-type tariff._")
+                + f"\n\n_Active: violation (SAP-confirmed), possible tampering, or possible missing NRV. "
+                  f"Inactive: consumption check, possible tampering, leakage, closed-valve artefact. "
+                  f"Violation amount is m³ at risk × premise-type tariff — forward-consumption proxy, "
+                  f"not measured reverse volume (pending CR)._")
     rep.chart("Reverse-flow meters by cause", "donut", [(c, len(v)) for c, v in by_cause.items()])
 
-    # Section 3 — scenario
+    # ── Section 3 — scenario ──
     srows = [[s, fmt_num(len(v)), fmt_num(sum(r["m3"] or 0 for r in v)),
               fmt_num(sum(r["aed"] or 0 for r in v)),
               "Inspection candidate" if s == SCEN_ACTIVE else
-              ("No inspection — premise note" if s == SCEN_MOVED_OUT else "Review by a person")]
+              ("Review — possible unauthorized consumption" if s == SCEN_MOVED_OUT_REVIEW else
+               ("No inspection — premise note" if s == SCEN_MOVED_OUT else "Review by a person"))]
              for s, v in by_scen.items() if v]
     rep.section("3. Reverse flow by scenario (MoM 1.2)",
                 md_table(["Scenario", "Meters", "Est. m³/month", "Est. violation AED", "Action"], srows))
 
-    # Section 4 — ranked
+    # ── Section 4 — ranked (business columns — NO Z9/ZM codes) ──
     hd = ["Meter (MSN)", "Contract account", "Account status", "Cause", "Consumption",
-          "Region", "District", "Alarms", "Est. m³/month", "Est. AED",
-          "Z9", "ZM", "Action"]
+          "Region", "District", "Alarms", "Est. m³/month", "Est. AED", "Action"]
     lrows = [[r["msn"], r["account_number"], r["account_status"], r["class"], r["activity"],
               r["region"] or "—", r["district"] or "—", fmt_num(r["alarms"]),
               fmt_num(r["m3"], 1) if r["m3"] is not None else "—",
               fmt_num(r["aed"]) if r["aed"] else "—",
-              "Y" if r["sap_violation"] else "N",
-              "Y" if r["sap_inspection"] else "N",
               CLASS_ACTION.get(r["class"], "—")] for r in rows[:LIST_LIMIT]]
     rep.section("4. Premises ranked by violation amount / volume at risk",
                 md_table(hd, lrows, LIST_LIMIT, len(rows)))
 
-    # Drill-downs
+    # ── Drill-downs (business columns only — no SAP codes shown) ──
     dcols = ["Meter (MSN)", "Contract account", "Account status", "Cause", "Consumption",
-             "Region", "District", "Alarms", "Est. m³/month", "Est. AED",
-             "Z9 violation", "ZM inspection", "Action"]
+             "Region", "District", "Alarms", "Est. m³/month", "Est. AED", "Action"]
 
     def drow(r):
         return [r["msn"], r["account_number"], r["account_status"], r["class"], r["activity"],
                 r["region"] or "—", r["district"] or "—", r["alarms"],
                 r["m3"] if r["m3"] is not None else None,
                 r["aed"] if r["aed"] is not None else None,
-                "Y" if r["sap_violation"] else "N",
-                "Y" if r["sap_inspection"] else "N",
                 CLASS_ACTION.get(r["class"], "—")]
 
     rep.detail("all", "All reverse-flow meters", dcols, [drow(r) for r in rows], total=len(rows))
     rep.detail("active", "Active with reverse flow — inspection candidate", dcols,
                [drow(r) for r in by_scen[SCEN_ACTIVE]], total=len(by_scen[SCEN_ACTIVE]))
     rep.detail("inactive", "Inactive / moved-out with reverse flow", dcols,
-               [drow(r) for r in by_scen[SCEN_MOVED_OUT]], total=len(by_scen[SCEN_MOVED_OUT]))
-    rep.detail("violation_z9", "Violation (QMART=Z9)", dcols,
-               [drow(r) for r in violation_meters], total=len(violation_meters))
-    rep.detail("inspection_zm", "Inspection / replacement (QMART=ZM)", dcols,
-               [drow(r) for r in rows if r["sap_inspection"]], total=sum(1 for r in rows if r["sap_inspection"]))
-    rep.detail("missing_nrv", "Missing NRV", dcols, [drow(r) for r in by_cause.get(CAUSE_NRV, [])],
+               [drow(r) for r in (by_scen[SCEN_MOVED_OUT] + by_scen[SCEN_MOVED_OUT_REVIEW])],
+               total=len(by_scen[SCEN_MOVED_OUT]) + len(by_scen[SCEN_MOVED_OUT_REVIEW]))
+    rep.detail("violation", "Confirmed violation", dcols,
+               [drow(r) for r in violation_meters], total=len(violation_meters),
+               note="Meters with a SAP-confirmed violation notification.")
+    rep.detail("inspection_logged", "Inspection / replacement already logged", dcols,
+               [drow(r) for r in rows if r["sap_inspection"]], total=sum(1 for r in rows if r["sap_inspection"]),
+               note="Meters with a SAP-confirmed meter inspection / replacement notification already logged.")
+    rep.detail("missing_nrv", "Possible Missing NRV", dcols, [drow(r) for r in by_cause.get(CAUSE_NRV, [])],
                total=len(by_cause.get(CAUSE_NRV, [])))
-    rep.detail("possible_tampering", "Possible tampering (no Z9 yet)", dcols,
+    rep.detail("possible_tampering", "Possible tampering", dcols,
                [drow(r) for r in by_cause.get(CAUSE_TAMPER, [])], total=len(by_cause.get(CAUSE_TAMPER, [])))
-    rep.detail("leakage_inactive", "Leakage on inactive account", dcols,
+    rep.detail("leakage_inactive", "Inactive — leakage present", dcols,
                [drow(r) for r in by_cause.get(CAUSE_LEAK_INACTIVE, [])],
                total=len(by_cause.get(CAUSE_LEAK_INACTIVE, [])))
+    rep.detail("inactive_consumption", "Inactive — consumption detected (review)", dcols,
+               [drow(r) for r in by_cause.get(CAUSE_INACTIVE_CONSUMPTION, [])],
+               total=len(by_cause.get(CAUSE_INACTIVE_CONSUMPTION, [])),
+               note="Inactive account with ongoing consumption — verify disconnect (possible unauthorized use).")
+    rep.detail("inactive_closed_valve", "Inactive — closed valve artefact", dcols,
+               [drow(r) for r in by_cause.get(CAUSE_INACTIVE_CLOSED_VALVE, [])],
+               total=len(by_cause.get(CAUSE_INACTIVE_CLOSED_VALVE, [])),
+               note="Inactive account with reverse flow but no consumption / leakage — likely closed-valve artefact. No inspection.")
 
-    # KPIs
+    # ── KPIs (business labels — no SAP codes) ──
     rep.kpi("active", "Active with reverse flow", len(by_scen[SCEN_ACTIVE]), better="down")
-    rep.kpi("inactive", "Inactive / moved-out", len(by_scen[SCEN_MOVED_OUT]), better="down")
-    rep.kpi("violation_z9", "Violation (Z9)", len(violation_meters), better="down")
-    rep.kpi("inspection_zm", "Inspection / replacement (ZM)",
+    rep.kpi("inactive", "Inactive / moved-out", len(by_scen[SCEN_MOVED_OUT]) + len(by_scen[SCEN_MOVED_OUT_REVIEW]), better="down")
+    rep.kpi("violation", "Confirmed violation", len(violation_meters), better="down")
+    rep.kpi("inspection_logged", "Inspection / replacement logged",
             sum(1 for r in rows if r["sap_inspection"]), better="down")
     rep.kpi("total_aed", "Total violation amount (AED)", round(total_aed), better="down")
-    rep.kpi("violation_aed", "Violation (Z9) amount (AED)", round(violation_aed), better="down")
+    rep.kpi("violation_aed", "Violation amount (AED)", round(violation_aed), better="down")
     rep.kpi("m3", "Est. m³/month at risk", round(total_m3), better="down")
     rep.kpi("scored", "Meters scored", len(rows))
 
@@ -612,25 +632,26 @@ def build(servers):
         "window_end": fmt_dt(latest, False), "window_days": WINDOW_DAYS,
         "meters_scored": len(rows),
         "active_meters": len(by_scen[SCEN_ACTIVE]),
-        "inactive_meters": len(by_scen[SCEN_MOVED_OUT]),
-        "violation_z9": len(violation_meters),
-        "inspection_zm": sum(1 for r in rows if r["sap_inspection"]),
+        "inactive_meters": len(by_scen[SCEN_MOVED_OUT]) + len(by_scen[SCEN_MOVED_OUT_REVIEW]),
+        "violation_count": len(violation_meters),
+        "inspection_logged": sum(1 for r in rows if r["sap_inspection"]),
         "total_m3_at_risk": round(total_m3),
         "total_aed": round(total_aed),
         "violation_aed": round(violation_aed),
     })
     rep.subject = (f"Reverse-flow revenue assurance – {NOW.strftime('%d %b %Y')}: "
-                   f"{fmt_num(len(rows))} meters, {fmt_num(len(violation_meters))} Z9 violations, "
+                   f"{fmt_num(len(rows))} meters, {fmt_num(len(violation_meters))} confirmed violations, "
                    f"AED {fmt_num(round(total_aed))} at risk")
     if rep.banner:
         rep.subject = "[DATA STALE] " + rep.subject
     rep.summary = [
         f"{fmt_num(len(by_scen[SCEN_ACTIVE]))} active-account meters are inspection candidates; "
-        f"{fmt_num(len(by_scen[SCEN_MOVED_OUT]))} moved-out accounts need no inspection.",
-        f"{fmt_num(len(violation_meters))} meters have a SAP QMART=Z9 violation; "
-        f"{fmt_num(sum(1 for r in rows if r['sap_inspection']))} have a QMART=ZM inspection/replacement.",
+        f"{fmt_num(len(by_scen[SCEN_MOVED_OUT]))} moved-out accounts with closed-valve artefact; "
+        f"{fmt_num(len(by_scen[SCEN_MOVED_OUT_REVIEW]))} inactive with consumption (review).",
+        f"{fmt_num(len(violation_meters))} meters have a confirmed violation; "
+        f"{fmt_num(sum(1 for r in rows if r['sap_inspection']))} have an inspection/replacement already logged.",
         f"Estimated violation amount AED {fmt_num(round(total_aed))} across {fmt_num(len(rows))} meters "
-        f"({fmt_num(round(total_m3))} m³/month at risk).",
+        f"({fmt_num(round(total_m3))} m³/month at risk) — forward-consumption proxy, not measured reverse volume.",
     ]
     return rep
 

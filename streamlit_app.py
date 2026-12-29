@@ -4,7 +4,7 @@ import importlib.util
 import streamlit as st
 import pandas as pd
 
-# ── Connection from Render environment ──
+# ── Connection ──
 ES_URL = os.environ.get("ES_URL", "")
 API_KEY = os.environ.get("API_KEY", "")
 
@@ -14,7 +14,7 @@ if not ES_URL or not API_KEY:
     st.error("Missing ES_URL or API_KEY environment variables. Add them in Render → Environment.")
     st.stop()
 
-# ── Sidebar: which agent/logic to run ──
+# ── Sidebar ──
 AGENT_FILES = {
     "A4 — Logic A (With Dates / Asset Life)": "A4_meter_health_with_data.py",
     "A4 — Logic B (Alarm-Event RUL / No Dates)": "A4_meter_health_without_data.py",
@@ -27,7 +27,7 @@ AGENT_FILE = AGENT_FILES[choice]
 st.title(f"A4/A6 · {choice}")
 st.caption("Demo mode — India reference dummy data · real logic executed via core_stub")
 
-# ── Import core_stub and expose helpers as globals ──
+# ── Import core_stub ──
 import core_stub
 for name in dir(core_stub):
     if not name.startswith("_"):
@@ -41,11 +41,11 @@ for name in dir(core_stub):
         setattr(agent_mod, name, getattr(core_stub, name))
 spec.loader.exec_module(agent_mod)
 
-# ── Build servers list ──
+# ── Build servers ──
 server = core_stub.ElasticCloudServer(name="Elastic Search - HES", url=ES_URL, api_key=API_KEY)
 servers = [server]
 
-# ── Call build(servers) ──
+# ── Call build ──
 with st.spinner(f"Running {AGENT_FILE} build(servers)…"):
     try:
         report = agent_mod.build(servers)
@@ -58,26 +58,29 @@ st.success(f"build() completed — rendering the Report for {choice}.")
 
 # ═══════════════════════════════════════════════════════════════════════════
 # COLOR HIERARCHY
-#   Red    = Highest priority (Overdue, Failed, Violation Z9, AED)
-#   Orange = High priority    (High-risk, Battery-low, Active with reverse flow)
-#   Yellow = Medium priority  (Medium-risk, Inspection ZM)
-#   Green  = Low / Safe       (Inactive / moved-out, Meters scored)
 # ═══════════════════════════════════════════════════════════════════════════
 
 def kpi_color(label: str) -> str:
     l = label.lower()
+    # Red — highest priority
     if any(w in l for w in ("overdue", "hardware failure", "hardware failures", "failed",
-                            "violation", "total violation", "violation (z9)", "violation (z9) amount")):
-        return "#C62828"     # Red — highest priority
+                            "violation", "total violation", "warranty opportunity",
+                            "composite health < 50")):
+        return "#C62828"
+    # Orange — high priority
     if any(w in l for w in ("high-risk", "high risk", "battery-low", "battery low",
+                            "battery ≤ 10", "battery 10–20", "battery ≤ 20",
                             "active with reverse flow", "active")):
-        return "#E65100"     # Orange — high priority
-    if any(w in l for w in ("medium-risk", "medium risk",
-                            "inspection / replacement", "inspection", "zm")):
-        return "#F9A825"     # Yellow — medium priority
-    if any(w in l for w in ("inactive", "moved-out", "scored", "meters scored",
-                            "est. m³/month", "est. m3/month", "m³/month at risk")):
-        return "#2E7D32"     # Green — informational / safe
+        return "#E65100"
+    # Yellow — medium priority
+    if any(w in l for w in ("medium-risk", "medium risk", "warranty expired",
+                            "battery 20–40", "battery > 20",
+                            "inspection / replacement", "inspection logged")):
+        return "#F9A825"
+    # Green — informational / healthy
+    if any(w in l for w in ("battery > 40", "inactive", "moved-out", "scored", "meters scored",
+                            "est. m³", "est. m3", "m³/month", "m3/month")):
+        return "#2E7D32"
     return "#37474F"
 
 def kpi_card(label, value):
@@ -96,26 +99,46 @@ def kpi_card(label, value):
     """
 
 # ═══════════════════════════════════════════════════════════════════════════
-# KPI → drill-down mapping (for "View list" + CSV)
+# KPI → DRILL-DOWN MAP (A4 + A5 + A6)
 # ═══════════════════════════════════════════════════════════════════════════
 
 KPI_DETAIL_MAP = {
-    # ── A4 keys ──
+    # ── A4 core ──
     "high_risk": ["high_risk", "scored"],
     "high-risk": ["high_risk", "scored"],
     "medium_risk": ["medium_risk"],
     "medium-risk": ["medium_risk"],
     "failed": ["failed"],
     "hardware failure": ["failed"],
-    "battery": ["battery", "scored"],
+    "hardware failures": ["failed"],
     "battery-low": ["battery", "scored"],
+    "battery low": ["battery", "scored"],
     "overdue_install": ["overdue_install", "scored"],
-    "overdue (install": ["overdue_install", "scored"],
-    "overdue_battery": ["battery", "scored"],
-    "overdue battery": ["battery", "scored"],
+    "overdue replacement": ["overdue_install", "scored"],
+    "overdue battery": ["overdue_battery", "battery"],
+    "overdue_battery": ["overdue_battery", "battery"],
     "scored": ["scored"],
     "meters scored": ["scored"],
-    # ── A5 keys — new business-friendly labels ──
+    # ── A4 new — battery bands ──
+    "warranty_opportunity": ["warranty_opportunity", "scored"],
+    "warranty opportunity": ["warranty_opportunity", "scored"],
+    "warranty_expired": ["warranty_expired", "scored"],
+    "warranty expired": ["warranty_expired", "scored"],
+    "bat_low_10": ["bat_low_10", "scored"],
+    "battery ≤ 10%": ["bat_low_10", "scored"],
+    "bat_10_20": ["bat_10_20", "scored"],
+    "battery 10–20%": ["bat_10_20", "scored"],
+    "bat_20_40": ["bat_20_40", "scored"],
+    "battery 20–40%": ["bat_20_40", "scored"],
+    "bat_gt_40": ["bat_gt_40", "scored"],
+    "battery > 40%": ["bat_gt_40", "scored"],
+    "bat_le_20": ["bat_le_20", "scored"],
+    "battery ≤ 20%": ["bat_le_20", "scored"],
+    "bat_gt_20": ["bat_gt_20", "scored"],
+    "battery > 20%": ["bat_gt_20", "scored"],
+    "composite_low": ["composite_low", "scored"],
+    "composite health": ["composite_low", "scored"],
+    # ── A5 ──
     "confirmed violation": ["violation", "all"],
     "violation": ["violation", "all"],
     "inspection / replacement logged": ["inspection_logged", "all"],
@@ -125,9 +148,10 @@ KPI_DETAIL_MAP = {
     "active with reverse flow": ["active", "all"],
     "inactive / moved-out": ["inactive", "all"],
     "est. m³/month at risk": ["all"],
+    "est. m3/month at risk": ["all"],
     "m³/month at risk": ["all"],
-    "meters scored": ["all", "scored"],   # A5 uses `all` — A4 uses `scored`
-    # ── A6 keys ──
+    "m3/month at risk": ["all"],
+    # ── A6 ──
     "visits": ["visits"],
     "visits today": ["visits"],
     "critical": ["critical_visits", "visits"],
@@ -136,6 +160,8 @@ KPI_DETAIL_MAP = {
     "alarmed meters with no visit": ["suppressed"],
     "alarmed": ["alarmed"],
     "meters alarmed": ["alarmed"],
+    "visit_rate": ["visits"],
+    "visits per 1,000": ["visits"],
 }
 
 def _find_detail(rep, key):
@@ -145,8 +171,8 @@ def _find_detail(rep, key):
     return None
 
 def kpi_detail_rows(rep, kpi_key, kpi_label):
+    """Try every pattern in KPI_DETAIL_MAP; return first drill-down that has rows."""
     lbl = f"{kpi_key} {kpi_label}".lower()
-    # Try every pattern — return the first that finds a real drill-down
     for pattern, keys in KPI_DETAIL_MAP.items():
         if pattern not in lbl:
             continue
@@ -181,20 +207,26 @@ def _reorder_kpis(kpis):
         lbl = (k.get("label") or "").lower()
         if "high" in key or "high-risk" in lbl:
             return 0
-        if "battery" in key and "overdue" not in key:
+        if "battery" in key and "overdue" not in key and "le" not in key and "gt" not in key:
             return 1
         if "medium" in key or "medium" in lbl:
             return 2
         if "failed" in key or "hardware" in lbl:
             return 3
-        if "overdue_install" in key or "install" in lbl:
+        if "overdue_install" in key or "overdue replacement" in lbl:
             return 4
-        if "overdue_battery" in key:
+        if "warranty_opportunity" in key or "warranty opportunity" in lbl:
             return 5
-        if "scored" in key or "scored" in lbl:
+        if "bat_le_20" in key or "battery ≤ 20" in lbl:
             return 6
-        # A5 ordering — put violation first, then active/inactive
-        if "violation_z9" in key or "violation" in lbl:
+        if "warranty_expired" in key or "warranty expired" in lbl:
+            return 7
+        if "overdue_battery" in key:
+            return 8
+        if "scored" in key or "scored" in lbl:
+            return 9
+        # A5
+        if "violation" in key or "confirmed violation" in lbl:
             return 0.5
         if "inspection" in key or "zm" in lbl:
             return 2.5
@@ -206,7 +238,7 @@ def _reorder_kpis(kpis):
             return 1.5
         if "inactive" in key:
             return 2.0
-        return 7
+        return 10
     return sorted(kpis, key=rank)
 
 if report.kpis:
@@ -265,7 +297,7 @@ if report.charts:
         except Exception as e:
             st.warning(f"Chart could not render: {e}")
 
-# ── Detail tables with colored risk/timeline cells ──
+# ── Detail tables ──
 if report.details:
     st.divider()
     st.subheader("Drill-downs")

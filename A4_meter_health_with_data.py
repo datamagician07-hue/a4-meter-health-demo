@@ -8,7 +8,7 @@ SAP STAT handling:
   · INST  → installed & working → include
   · AVLB  → available, not connected to premise → suppress (unless INST also present)
   · ESTO  → in warehouse → suppress (unless INST also present)
-  · DLFL  → deletion flag → ALWAYS suppress (highest priority)
+  · DLFL  → deletion flag → ALWAYS suppress
   · INST wins over AVLB / ESTO duplicates
   · DLFL wins over INST
 
@@ -18,8 +18,7 @@ Two lifecycle clocks:
   · Effective replacement = min(battery, meter)
 
 Warranty opportunity (cost-optimization):
-  If warranty still active AND meter needs replacement (battery ≤ 30% or effective_days ≤ 180)
-  → "Warranty Opportunity — Replace Now" — above High risk priority tier.
+  If warranty still active AND meter needs replacement → "Warranty Opportunity — Replace Now"
 """
 # ═══════════════════════════════ CONFIGURATION ═══════════════════════════════
 
@@ -48,11 +47,11 @@ SAP_FIELDS_SRC = [
     "Stat", "Valid to", "Valid Fr.", "Created On"
 ]
 
-# ── Stat values (from SAP business rules) ──
-STAT_INST = "INST"   # installed & working → include
-STAT_AVLB = "AVLB"   # available, not connected → suppress unless INST present
-STAT_ESTO = "ESTO"   # in warehouse → suppress unless INST present
-STAT_DLFL = "DLFL"   # deletion flag → ALWAYS suppress
+# ── Stat values ──
+STAT_INST = "INST"
+STAT_AVLB = "AVLB"
+STAT_ESTO = "ESTO"
+STAT_DLFL = "DLFL"
 
 # ── Account-status lookup ──
 ACC_FIELD_METER = "MeterNumber"
@@ -129,14 +128,14 @@ MODEL_BATTERY_LIFE_YEARS = {
 }
 DEFAULT_BATTERY_LIFE_YEARS = 10
 
-# ── Warranty — proposed, pending supplier confirmation ──
+# ── Warranty — proposed ──
 WARRANTY_YEARS_PROPOSED = 5
 WARRANTY_BASIS = "proposed — InstDate + 5 yr — confirm with supplier"
 
-# ── Warranty opportunity thresholds (proposed) ──
-WARRANTY_OPP_BATTERY_PCT = 30.0    # battery remaining ≤ 30% → eligible
-WARRANTY_OPP_EFFECTIVE_DAYS = 180  # effective replacement ≤ 6 months
-WARRANTY_OPP_EXPIRY_DAYS = 180     # warranty expiring within 6 months (context)
+# ── Warranty opportunity thresholds ──
+WARRANTY_OPP_BATTERY_PCT = 30.0
+WARRANTY_OPP_EFFECTIVE_DAYS = 180
+WARRANTY_OPP_EXPIRY_DAYS = 180
 
 DEMO_INSTALL_AGE_SPAN_YEARS = 10
 DEMO_MANUFACTURE_TO_INSTALL_DAYS = 90
@@ -146,14 +145,12 @@ DEMO_DATE_OVERRIDES = {
     "MTR-900114": 9.30, "MTR-900115": 5.00,
 }
 
-# ── Composite health % — proposed weights ──
+# ── Composite health % ──
 COMPOSITE_WEIGHTS = {"age": 0.30, "battery": 0.25, "comms": 0.20, "faults": 0.15, "reading": 0.10}
 COMPOSITE_BASIS = "proposed weights — pending business validation"
 
 # ── Enrichers ──
-ENRICHERS = {
-    "brand_from_usn": True, "tamper": True, "comms": True, "stock": False,
-}
+ENRICHERS = {"brand_from_usn": True, "tamper": True, "comms": True, "stock": False}
 USN_BRAND_PREFIX_LEN = 3
 BRAND_NAMES = {}
 
@@ -208,8 +205,7 @@ FLOW = {
   "Score every alarmed meter",
   "Enrich from SAP: InstDate, CM, Manufacturer, Stat (INST wins over AVLB/ESTO; DLFL always suppressed)",
   "Two clocks — Battery (CM + 10 yr) & Meter (InstDate + 15 yr); effective = min",
-  "Compute Battery Remaining %, Meter Age Health %, Composite Health %",
-  "Warranty opportunity: warranty active + (battery ≤ 30% or effective ≤ 180d) → Priority 'Warranty Opportunity'",
+  "Warranty opportunity: warranty active + (battery ≤ 30% or effective ≤ 180d)",
   "Suppress moved-out accounts (activeaccountupd-2026.Status)",
   "Emit A4 → A6 signal table",
  ],
@@ -286,12 +282,6 @@ def _demo_manufacture_date(install_date):
     return install_date - timedelta(days=DEMO_MANUFACTURE_TO_INSTALL_DAYS)
 
 def _pick_sap_slice(docs_list):
-    """Choose the SAP row to use for this serial — handles multiple slices.
-    Rules (per business):
-      - DLFL (deletion flag) → always suppressed
-      - INST present → INST wins over AVLB / ESTO duplicates
-      - No INST → AVLB / ESTO → suppress (not installed)
-    Returns chosen dict with _has_inst, _has_dlfl, _all_stats."""
     if not docs_list:
         return None
     stats = [str(d.get("Stat") or "").upper() for d in docs_list]
@@ -306,7 +296,6 @@ def _pick_sap_slice(docs_list):
     return chosen
 
 def _load_sap_meter_master(es, msns):
-    """Fetch all current slices per serial (Valid to >= 9000) — up to 5 per serial."""
     if not msns:
         return {}
     out = {}
@@ -375,18 +364,13 @@ def _account_suppressed(acct):
     return False
 
 def _stat_suppressed(sap_meter):
-    """Per business rules:
-      - DLFL (deletion flag) → always suppress (highest priority)
-      - INST present → include (INST wins over AVLB / ESTO duplicates)
-      - Only AVLB / ESTO (no INST) → suppress (not installed)
-    """
     if not sap_meter:
         return False
     if sap_meter.get("_has_dlfl"):
-        return True     # DLFL always wins
+        return True
     if sap_meter.get("_has_inst"):
-        return False    # INST wins over AVLB / ESTO
-    return True         # no INST → AVLB / ESTO only → suppress
+        return False
+    return True
 
 def _parse_manufacture_year(cm):
     try:
@@ -398,8 +382,6 @@ def _parse_manufacture_year(cm):
     return None
 
 def _enrich_dates(msn, meta, sap_meter, acct):
-    """Resolve dates. Priority: SAP InstDate > account InstDate > demo hash.
-    CM empty → use InstDate as manufacture date (battery age = meter age)."""
     model = str(meta.get("MaterialCode") or "")
     life_years = MODEL_EXPECTED_LIFE_YEARS.get(model, DEFAULT_EXPECTED_LIFE_YEARS)
     battery_years = MODEL_BATTERY_LIFE_YEARS.get(model, DEFAULT_BATTERY_LIFE_YEARS)
@@ -425,7 +407,6 @@ def _enrich_dates(msn, meta, sap_meter, acct):
         install = _demo_install_date(msn, usn, model)
         basis = "demo — deterministic hash"
 
-    # CM empty → use InstDate as manufacture date (conservative — battery starts at install)
     if not manufacture:
         manufacture = install
         basis = basis + " (CM empty — using InstDate as manufacture)"
@@ -476,8 +457,6 @@ def _lifecycle_metrics(dates):
     }
 
 def _warranty_opportunity(lifecycle, dates):
-    """Cost-optimization: warranty active + meter needs replacement soon →
-    replace NOW within warranty."""
     if not lifecycle.get("warranty_active"):
         return False
     if lifecycle.get("battery_pct") is not None and lifecycle["battery_pct"] <= WARRANTY_OPP_BATTERY_PCT:
@@ -674,7 +653,6 @@ def build(servers):
                 if dt:
                     first_bat_90d[str(b["key"])] = dt
 
-    # ── SAP meter master lookup — multiple slices per serial, INST wins ──
     sap_meters = _load_sap_meter_master(es, ids)
     if sap_meters:
         n_inst = sum(1 for m in sap_meters.values() if m.get("_has_inst"))
@@ -734,8 +712,7 @@ def build(servers):
     if suppressed_accounts:
         decision("moved-out accounts suppressed", f"{suppressed_accounts} INACTIVE/DISCONNECTED suppressed")
     if suppressed_stat:
-        decision("non-INST meters suppressed",
-                 f"{suppressed_stat} AVLB / ESTO / DLFL meters suppressed per SAP Stat rule")
+        decision("non-INST meters suppressed", f"{suppressed_stat} AVLB / ESTO / DLFL suppressed")
 
     scored.sort(key=lambda s: -s["pts"])
 
@@ -772,7 +749,6 @@ def build(servers):
     def band(pts):
         return "High" if pts >= HIGH_RISK_SCORE else ("Medium" if pts >= MEDIUM_RISK_SCORE else "Low")
 
-    # ── Section 2 — highest health scores ──
     rows = [[s["msn"], s["meta"].get("USN"), s["meta"].get("ContractAccount"), s["meta"].get("PremiseType"),
              s["meta"].get("MaterialCode"), s["brand"] or "—",
              s["manufacturer"] or "—", s["manufacture_year"] or "—",
@@ -837,21 +813,18 @@ def build(servers):
                note="Every meter that received a health score in this run.")
     rep.detail("warranty_opportunity", "Warranty Opportunity — Replace Now", dcols,
                [drow(s) for s in warranty_opps],
-               note=f"Warranty active + (battery ≤ {WARRANTY_OPP_BATTERY_PCT}% or effective ≤ "
-                    f"{WARRANTY_OPP_EFFECTIVE_DAYS}d) → replace now within warranty to save cost.")
+               note=f"Warranty active + (battery ≤ {WARRANTY_OPP_BATTERY_PCT}% or effective ≤ {WARRANTY_OPP_EFFECTIVE_DAYS}d)")
+
+    all_with_lifecycle = [s for s in scored if s["lifecycle"].get("battery_pct") is not None]
+    all_with_meter_life = [s for s in scored if s["lifecycle"].get("age_pct") is not None]
 
     # ── Battery lifecycle section 5c ──
-    all_with_lifecycle = [s for s in scored if s["lifecycle"].get("battery_pct") is not None]
     if all_with_lifecycle:
         def battery_band(pct):
-            if pct is None:
-                return "Unknown"
-            if pct > 40:
-                return "> 40% — Healthy"
-            if pct > 20:
-                return "20–40% — Aging"
-            if pct > 10:
-                return "10–20% — Replacement planning"
+            if pct is None: return "Unknown"
+            if pct > 40: return "> 40% — Healthy"
+            if pct > 20: return "20–40% — Aging"
+            if pct > 10: return "10–20% — Replacement planning"
             return "≤ 10% — Critical"
 
         band_rows = {}
@@ -863,24 +836,17 @@ def build(servers):
                  for b in order if band_rows.get(b)]
         rep.section("5c. Battery remaining life forecast (manufacturing year + 10 yr)",
                     md_table(["Battery remaining band", "Meters", "Of which high risk"], brows)
-                    + "\n\n_Battery age = NOW − manufacturing year (CM). Expected battery life = 10 yr. "
-                      "Battery remaining % = 100 × (1 − battery_age / 10). "
-                      "If CM is empty (older meters) → InstDate is used as manufacture date._")
+                    + "\n\n_Battery age = NOW − manufacturing year (CM). Expected battery life = 10 yr._")
         rep.chart("Battery remaining life bands", "bar",
                   [(b, len(band_rows.get(b, []))) for b in order if band_rows.get(b)], y="Meters")
 
     # ── Meter lifecycle section 5d ──
-    all_with_meter_life = [s for s in scored if s["lifecycle"].get("age_pct") is not None]
     if all_with_meter_life:
         def age_band(pct):
-            if pct is None:
-                return "Unknown"
-            if pct > 70:
-                return "> 70% — Healthy"
-            if pct > 50:
-                return "50–70% — Aging"
-            if pct > 30:
-                return "30–50% — Replacement planning"
+            if pct is None: return "Unknown"
+            if pct > 70: return "> 70% — Healthy"
+            if pct > 50: return "50–70% — Aging"
+            if pct > 30: return "30–50% — Replacement planning"
             return "≤ 30% — Critical"
 
         band_rows2 = {}
@@ -892,8 +858,7 @@ def build(servers):
                   for b in order2 if band_rows2.get(b)]
         rep.section("5d. Meter age-based health forecast (installation date + 15 yr)",
                     md_table(["Meter age health band", "Meters", "Of which high risk"], brows2)
-                    + "\n\n_Meter age = NOW − installation date. Expected meter life = 15 yr. "
-                      "Age-based health % = 100 × (1 − meter_age / 15)._")
+                    + "\n\n_Meter age = NOW − installation date. Expected meter life = 15 yr._")
 
     # ── Warranty opportunity section 5g ──
     if warranty_opps:
@@ -903,14 +868,12 @@ def build(servers):
                  for s in warranty_opps[:LIST_LIMIT]]
         rep.section("5g. Warranty Opportunity — Replace Now to save cost",
                     md_table(["Meter (MSN)", "Contract account", "Premise type", "Model",
-                              "Battery %", "Days to effective replacement", "Warranty remaining (days)"],
+                              "Battery %", "Days to effective", "Warranty remaining (days)"],
                              wrows, LIST_LIMIT, len(warranty_opps))
-                    + f"\n\n_Meters where warranty is active AND either battery ≤ {WARRANTY_OPP_BATTERY_PCT}% "
-                      f"or effective replacement ≤ {WARRANTY_OPP_EFFECTIVE_DAYS} days. "
-                      f"Replace within warranty to avoid out-of-pocket cost. "
-                      f"Warranty basis: {WARRANTY_BASIS}._")
+                    + f"\n\n_Warranty active + (battery ≤ {WARRANTY_OPP_BATTERY_PCT}% or effective ≤ "
+                      f"{WARRANTY_OPP_EFFECTIVE_DAYS}d) → replace within warranty to save cost._")
 
-    # ── Summary counts for KPIs ──
+    # ── Summary counts ──
     bat_low_10 = sum(1 for s in all_with_lifecycle if (s["lifecycle"].get("battery_pct") or 0) <= 10)
     bat_10_20 = sum(1 for s in all_with_lifecycle if 10 < (s["lifecycle"].get("battery_pct") or 0) <= 20)
     bat_20_40 = sum(1 for s in all_with_lifecycle if 20 < (s["lifecycle"].get("battery_pct") or 0) <= 40)
@@ -996,26 +959,51 @@ def build(servers):
                SIGNAL_SCHEMA_V1, sig_rows,
                note="Versioned handoff to Agent 6. A6 applies its own dispatch rules.")
 
-    # ── KPIs ──
+    # ── Drill-downs for every KPI ──
     bat = int(sub(ov.get("Battery low") or {}, "m", 0) or 0) if ov.get("Battery low") else 0
     brows = [drow(s) for s in scored if s["counts"].get("Battery low")]
     rep.detail("battery", f"Battery-low meters ({HEALTH_WINDOW_DAYS} d)", dcols, brows, total=bat)
-    rep.detail("overdue_install", "Effective replacement overdue",
-               dcols, [drow(s) for s in scored if s["lifecycle"].get("days") is not None and s["lifecycle"]["days"] <= 0])
+    rep.detail("overdue_install", "Effective replacement overdue", dcols,
+               [drow(s) for s in scored if s["lifecycle"].get("days") is not None and s["lifecycle"]["days"] <= 0],
+               total=overdue_install)
+    rep.detail("overdue_battery", "Overdue battery (RUL)", dcols,
+               [drow(s) for s in scored if s["lifecycle"].get("battery_days") is not None and s["lifecycle"]["battery_days"] <= 0],
+               total=overdue_battery)
+    rep.detail("bat_low_10", "Battery ≤ 10% (Critical)", dcols,
+               [drow(s) for s in all_with_lifecycle if (s["lifecycle"].get("battery_pct") or 0) <= 10],
+               total=bat_low_10)
+    rep.detail("bat_10_20", "Battery 10–20% (Replacement planning)", dcols,
+               [drow(s) for s in all_with_lifecycle if 10 < (s["lifecycle"].get("battery_pct") or 0) <= 20],
+               total=bat_10_20)
+    rep.detail("bat_20_40", "Battery 20–40% (Aging)", dcols,
+               [drow(s) for s in all_with_lifecycle if 20 < (s["lifecycle"].get("battery_pct") or 0) <= 40],
+               total=bat_20_40)
+    rep.detail("bat_gt_40", "Battery > 40% (Healthy)", dcols,
+               [drow(s) for s in all_with_lifecycle if (s["lifecycle"].get("battery_pct") or 0) > 40],
+               total=bat_gt_40)
+    rep.detail("bat_le_20", "Battery ≤ 20% (Critical + Replacement planning)", dcols,
+               [drow(s) for s in all_with_lifecycle if (s["lifecycle"].get("battery_pct") or 0) <= 20],
+               total=bat_low_10 + bat_10_20)
+    rep.detail("bat_gt_20", "Battery > 20% (Aging + Healthy)", dcols,
+               [drow(s) for s in all_with_lifecycle if (s["lifecycle"].get("battery_pct") or 0) > 20],
+               total=bat_20_40 + bat_gt_40)
+    rep.detail("warranty_expired", "Warranty expired (proposed)", dcols,
+               [drow(s) for s in scored if not s["lifecycle"].get("warranty_active")],
+               total=warranty_expired)
+    rep.detail("composite_low", "Composite health < 50%", dcols,
+               [drow(s) for s in scored if (s.get("composite_health") or 100) < 50],
+               total=composite_low)
 
+    # ── KPIs (consolidated — 10 core) ──
     rep.kpi("high_risk", "High-risk meters", len(high), better="down")
     rep.kpi("battery", f"Battery-low meters ({HEALTH_WINDOW_DAYS} d)", bat, better="down")
     rep.kpi("medium_risk", "Medium-risk meters", len(medium), better="down")
     rep.kpi("failed", f"Hardware failures ({HEALTH_WINDOW_DAYS} d)", failed_n, better="down")
-    rep.kpi("warranty_opportunity", "Warranty Opportunity — Replace Now", len(warranty_opps), better="down")
-    rep.kpi("bat_low_10", "Battery ≤ 10% (Critical)", bat_low_10, better="down")
-    rep.kpi("bat_10_20", "Battery 10–20% (Replacement planning)", bat_10_20, better="down")
-    rep.kpi("bat_20_40", "Battery 20–40% (Aging)", bat_20_40, better="down")
-    rep.kpi("bat_gt_40", "Battery > 40% (Healthy)", bat_gt_40, better="down")
-    rep.kpi("composite_low", "Composite health < 50%", composite_low, better="down")
     rep.kpi("overdue_install", "Overdue replacement (effective)", overdue_install, better="down")
-    rep.kpi("overdue_battery", "Overdue battery (RUL)", overdue_battery, better="down")
+    rep.kpi("warranty_opportunity", "Warranty Opportunity — Replace Now", len(warranty_opps), better="down")
+    rep.kpi("bat_le_20", "Battery ≤ 20%", bat_low_10 + bat_10_20, better="down")
     rep.kpi("warranty_expired", "Warranty expired (proposed)", warranty_expired, better="down")
+    rep.kpi("overdue_battery", "Overdue battery (RUL)", overdue_battery, better="down")
     rep.kpi("scored", "Meters scored", len(scored))
 
     rep.facts.update({
@@ -1026,6 +1014,7 @@ def build(servers):
         "warranty_opportunity_meters": len(warranty_opps),
         "battery_le_10pct": bat_low_10, "battery_10_20pct": bat_10_20,
         "battery_20_40pct": bat_20_40, "battery_gt_40pct": bat_gt_40,
+        "battery_le_20pct": bat_low_10 + bat_10_20, "battery_gt_20pct": bat_20_40 + bat_gt_40,
         "composite_health_lt_50pct": composite_low,
         "overdue_install_date": overdue_install, "overdue_battery_replacements": overdue_battery,
         "warranty_expired": warranty_expired,
@@ -1048,8 +1037,7 @@ def build(servers):
         f"{fmt_num(failed_n)} meters reported permanent hardware failure in the last {HEALTH_WINDOW_DAYS} days.",
         f"{fmt_num(bat)} meters raised a battery-low alarm; "
         f"{fmt_num(bat_low_10)} critical (≤10% battery), {fmt_num(bat_10_20)} in replacement planning (10–20%).",
-        f"{fmt_num(len(warranty_opps))} meters qualify for Warranty Opportunity — replace now within warranty "
-        f"(warranty active + battery ≤ {WARRANTY_OPP_BATTERY_PCT}% or effective ≤ {WARRANTY_OPP_EFFECTIVE_DAYS}d).",
+        f"{fmt_num(len(warranty_opps))} meters qualify for Warranty Opportunity — replace now within warranty.",
         f"{fmt_num(overdue_install)} overdue for effective replacement; "
         f"{fmt_num(warranty_expired)} warranty expired (proposed InstDate + {WARRANTY_YEARS_PROPOSED} yr)."
         + (f" {fmt_num(suppressed_accounts)} moved-out suppressed; {fmt_num(suppressed_stat)} non-INST suppressed."

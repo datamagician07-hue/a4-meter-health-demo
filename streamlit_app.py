@@ -65,21 +65,23 @@ def kpi_color(label: str) -> str:
     # Red — highest priority
     if any(w in l for w in ("overdue", "hardware failure", "hardware failures", "failed",
                             "violation", "total violation", "warranty opportunity",
-                            "composite health < 50")):
+                            "composite health < 50", "burst / overflow")):
         return "#C62828"
     # Orange — high priority
     if any(w in l for w in ("high-risk", "high risk", "battery-low", "battery low",
                             "battery ≤ 10", "battery 10–20", "battery ≤ 20",
-                            "active with reverse flow", "active")):
+                            "active with reverse flow", "active", "alarmed meters with no visit")):
         return "#E65100"
     # Yellow — medium priority
     if any(w in l for w in ("medium-risk", "medium risk", "warranty expired",
                             "battery 20–40", "battery > 20",
-                            "inspection / replacement", "inspection logged")):
+                            "inspection / replacement", "inspection logged",
+                            "visits today")):
         return "#F9A825"
     # Green — informational / healthy
     if any(w in l for w in ("battery > 40", "inactive", "moved-out", "scored", "meters scored",
-                            "est. m³", "est. m3", "m³/month", "m3/month")):
+                            "est. m³", "est. m3", "m³/month", "m3/month",
+                            "meters alarmed", "visits per 1,000")):
         return "#2E7D32"
     return "#37474F"
 
@@ -152,14 +154,14 @@ KPI_DETAIL_MAP = {
     "m³/month at risk": ["all"],
     "m3/month at risk": ["all"],
     # ── A6 ──
-    "visits": ["visits"],
     "visits today": ["visits"],
+    "visits": ["visits"],
+    "burst / overflow": ["critical_visits", "visits"],
     "critical": ["critical_visits", "visits"],
-    "burst / overflow visits": ["critical_visits", "visits"],
-    "suppressed": ["suppressed"],
     "alarmed meters with no visit": ["suppressed"],
-    "alarmed": ["alarmed"],
+    "suppressed": ["suppressed"],
     "meters alarmed": ["alarmed"],
+    "alarmed": ["alarmed"],
     "visit_rate": ["visits"],
     "visits per 1,000": ["visits"],
 }

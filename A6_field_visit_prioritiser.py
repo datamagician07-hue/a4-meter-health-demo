@@ -10,6 +10,7 @@ ENHANCEMENTS:
   · SAP notification maintenance history per meter
   · Active-account filter (activeaccountupd-2026.Status)
   · Rep.detail drill-downs for every KPI (View list + CSV)
+  · Visit rate % (out of 100, not 1,000)
 """
 # ═══════════════════════════════ CONFIGURATION ═══════════════════════════════
 
@@ -421,7 +422,7 @@ def build(servers):
                  f"{len(maint_history)} of {len(contract_accounts)} contract accounts have SAP notifications")
 
     open_after = latest - timedelta(hours=OPEN_HOURS)
-    premises, suppressed_n, self_cleared, durations, suppressed_accounts = {}, 0, 0, {}, 0
+    premises, self_cleared, durations, suppressed_accounts = {}, 0, {}, 0
     for b in mb:
         m = _meta(b)
         k = str(b["key"])
@@ -453,7 +454,6 @@ def build(servers):
             STATS["suppressed_rows"] += 1
             continue
         if score <= 0:
-            suppressed_n += 1
             continue
         p = premises.setdefault(key, {"score": 0.0, "work": [], "why": [], "meters": [], "meta": m,
                                       "a4_signals": [], "a5_signals": [], "acct": acct})
@@ -470,9 +470,17 @@ def build(servers):
         decision("moved-out accounts suppressed",
                  f"{suppressed_accounts} INACTIVE/DISCONNECTED or past MoveOutDate suppressed")
 
-    for key in [k for k, p in premises.items() if p["score"] < VISIT_MIN_SCORE]:
-        suppressed_n += len(premises.pop(key)["meters"])
-    visits = sorted(premises.values(), key=lambda p: -p["score"])
+    # Premises below visit threshold → drop
+    visits = []
+    for p in premises.values():
+        if p["score"] >= VISIT_MIN_SCORE:
+            visits.append(p)
+    visits = sorted(visits, key=lambda p: -p["score"])
+
+    # True suppressed_n = alarmed meters NOT in any visit
+    visit_msns_set = {mm for p in visits for mm in p["meters"]}
+    all_alarmed_msns = [str(b["key"]) for b in mb]
+    suppressed_n = len([k for k in all_alarmed_msns if k not in visit_msns_set])
 
     for p in visits:
         first_msn = p["meters"][0] if p["meters"] else None
@@ -499,7 +507,7 @@ def build(servers):
                      or _s(acct.get("RegionName"))
                      or p["meta"].get("SupFuncLoc") or "—")
 
-    crit = [p for p in visits if any(w_ in p["work"] for w_ in ("Attend burst", "Check overflow"))]
+    crit = [p for p in visits if "Attend burst" in p["work"] or "Check overflow" in p["work"]]
 
     # ── Section 1 — visits ranked ──
     rows = []
@@ -565,7 +573,7 @@ def build(servers):
                     md_table(["Outcome code", "Notifications"], [[k, fmt_num(n)] for k, n in codes])
                     + (f"\n\n_No fault found: {fmt_pct(nff / tot * 100)} of coded outcomes._" if tot else ""))
 
-    # ── Drill-downs (NEW — for View list) ──
+    # ── Drill-downs ──
     dcols = ["#", "Priority", "Meter(s)", "Contract account", "Premise type", "Zone/Region",
              "Score", "Open alarms", "Work on site", "Past notif", "Last notif"]
 
@@ -580,24 +588,19 @@ def build(servers):
                 f"{maint.get('count', 0)}" if maint else "0",
                 fmt_dt(maint.get("last"), False) if maint and maint.get("last") else "—"]
 
-    # KPI: Visits today — all visits
     rep.detail("visits", "Visits today — all", dcols,
                [drow(p, i + 1) for i, p in enumerate(visits)],
                total=len(visits),
                note="All premises that reach the visit score threshold today.")
 
-    # KPI: Burst / overflow visits — critical ones
     rep.detail("critical_visits", "Burst / overflow visits", dcols,
                [drow(p, i + 1) for i, p in enumerate(crit)],
                total=len(crit),
                note="Premises with a burst pipe or overflow alarm — attend first.")
 
-    # KPI: P1 visits
     rep.detail("visits_p1", "P1 visits — today", dcols,
                [drow(p, i + 1) for i, p in enumerate(by_pri.get("P1", []))],
                total=len(by_pri.get("P1", [])))
-
-    # KPI: P2 / P3 visits (bonus)
     rep.detail("visits_p2", "P2 visits — this week", dcols,
                [drow(p, i + 1) for i, p in enumerate(by_pri.get("P2", []))],
                total=len(by_pri.get("P2", [])))
@@ -605,23 +608,20 @@ def build(servers):
                [drow(p, i + 1) for i, p in enumerate(by_pri.get("P3", []))],
                total=len(by_pri.get("P3", [])))
 
-    # KPI: Alarmed meters with no visit — suppressed
-    # We need the list of alarmed meters below the visit threshold
     suppressed_meters = []
     for b in mb:
         k = str(b["key"])
-        in_visit = any(k in p["meters"] for p in visits)
-        if not in_visit:
-            m = _meta(b)
-            acct = accounts.get(k) or {}
-            suppressed_meters.append([k, _s(m.get("ContractAccount")), _s(m.get("PremiseType")),
-                                      _s(acct.get("RegionName")), int(b["doc_count"])])
-    rep.detail("suppressed", "Alarmed meters with no visit", 
+        if k in visit_msns_set:
+            continue
+        m = _meta(b)
+        acct = accounts.get(k) or {}
+        suppressed_meters.append([k, _s(m.get("ContractAccount")), _s(m.get("PremiseType")),
+                                  _s(acct.get("RegionName")), int(b["doc_count"])])
+    rep.detail("suppressed", "Alarmed meters with no visit",
                ["Meter (MSN)", "Contract account", "Premise type", "Region", "Alarms (30 d)"],
                suppressed_meters, total=len(suppressed_meters),
                note="Alarmed meters that stay below the visit threshold — no crew needed.")
 
-    # KPI: Meters alarmed (30 d) — all alarmed meters
     alarmed_meters = []
     for b in mb:
         m = _meta(b)
@@ -642,12 +642,13 @@ def build(servers):
     funnel("Premises to visit", len(visits), "one visit per contract account", "premises")
     funnel("Urgent: burst or overflow", len(crit), "attend first", "premises")
 
+    visit_rate_pct = round((len(visits) / alarmed * 100), 1) if alarmed else None
+
     rep.kpi("visits", "Visits today", len(visits), better="down")
     rep.kpi("critical", "Burst / overflow visits", len(crit), better="down")
     rep.kpi("suppressed", "Alarmed meters with no visit", suppressed_n)
     rep.kpi("alarmed", f"Meters alarmed ({EPISODE_WINDOW_DAYS} d)", alarmed)
-    rep.kpi("visit_rate", "Visits per 1,000 alarmed meters",
-            (len(visits) / alarmed * 1000) if alarmed else None, fmt="dec", better="down")
+    rep.kpi("visit_rate", "Visit rate %", visit_rate_pct, better="down")
 
     rep.facts.update({
         "day": fmt_dt(latest, False), "visits": len(visits), "critical_visits": len(crit),
@@ -659,6 +660,7 @@ def build(servers):
         "visits_p3": len(by_pri.get("P3", [])),
         "moved_out_suppressed": suppressed_accounts,
         "maintenance_history_loaded": len(maint_history),
+        "visit_rate_pct": visit_rate_pct,
     })
     rep.subject = (f"Field visits – {NOW.strftime('%d %b %Y')}: {fmt_num(len(visits))} visits "
                    f"({fmt_num(len(by_pri.get('P1', [])))} P1, {fmt_num(len(crit))} urgent), "

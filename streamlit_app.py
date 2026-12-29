@@ -70,13 +70,14 @@ def kpi_color(label: str) -> str:
     # Orange — high priority
     if any(w in l for w in ("high-risk", "high risk", "battery-low", "battery low",
                             "battery ≤ 10", "battery 10–20", "battery ≤ 20",
-                            "active with reverse flow", "active", "alarmed meters with no visit")):
+                            "active with reverse flow", "active",
+                            "alarmed meters with no visit")):
         return "#E65100"
     # Yellow — medium priority
     if any(w in l for w in ("medium-risk", "medium risk", "warranty expired",
                             "battery 20–40", "battery > 20",
                             "inspection / replacement", "inspection logged",
-                            "visits today")):
+                            "visits today", "visit rate")):
         return "#F9A825"
     # Green — informational / healthy
     if any(w in l for w in ("battery > 40", "inactive", "moved-out", "scored", "meters scored",
@@ -119,9 +120,9 @@ KPI_DETAIL_MAP = {
     "overdue replacement": ["overdue_install", "scored"],
     "overdue battery": ["overdue_battery", "battery"],
     "overdue_battery": ["overdue_battery", "battery"],
-    "scored": ["scored", "all"],
-    "meters scored": ["scored"],
-    # ── A4 new — battery bands ──
+    "scored": ["scored", "all"],           # A4 uses scored; A5 uses all
+    "meters scored": ["scored", "all"],    # same
+    # ── A4 new ──
     "warranty_opportunity": ["warranty_opportunity", "scored"],
     "warranty opportunity": ["warranty_opportunity", "scored"],
     "warranty_expired": ["warranty_expired", "scored"],
@@ -154,15 +155,17 @@ KPI_DETAIL_MAP = {
     "m³/month at risk": ["all"],
     "m3/month at risk": ["all"],
     # ── A6 ──
+    "burst / overflow": ["critical_visits", "visits"],
     "visits today": ["visits"],
     "visits": ["visits"],
-    "burst / overflow": ["critical_visits", "visits"],
     "critical": ["critical_visits", "visits"],
     "alarmed meters with no visit": ["suppressed"],
     "suppressed": ["suppressed"],
     "meters alarmed": ["alarmed"],
     "alarmed": ["alarmed"],
     "visit_rate": ["visits"],
+    "visit rate %": ["visits"],
+    "visit rate": ["visits"],
     "visits per 1,000": ["visits"],
 }
 
@@ -240,6 +243,17 @@ def _reorder_kpis(kpis):
             return 1.5
         if "inactive" in key:
             return 2.0
+        # A6
+        if "visits today" in lbl or key == "visits":
+            return 0.5
+        if "burst / overflow" in lbl:
+            return 0.2
+        if "suppressed" in key or "alarmed meters with no visit" in lbl:
+            return 3.5
+        if "alarmed" in key or "meters alarmed" in lbl:
+            return 8
+        if "visit_rate" in key or "visit rate" in lbl:
+            return 9
         return 10
     return sorted(kpis, key=rank)
 

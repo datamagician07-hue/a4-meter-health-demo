@@ -35,7 +35,7 @@ READS_BATCH = 40
 MIN_READ_SPAN_DAYS = 7
 
 # ── Account-status lookup (activeaccountupd-2026) ──
-ACC_FIELD_METER = "MeterNumber.keyword"
+ACC_FIELD_METER = "MeterNumber"          # was: "MeterNumber.keyword"
 ACC_FIELD_ACCT = "AccountNumber.keyword"
 ACC_FIELD_STATUS = "Status.keyword"
 ACC_FIELD_MOVEOUT = "MoveOutDate"

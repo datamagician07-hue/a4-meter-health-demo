@@ -1,35 +1,23 @@
 """
 A6 · Field Visit Prioritiser — Code-mode agent.
 
-Decides which premises a field crew should visit today, and what to do there. Each meter's alarms of the last
-30 days are grouped into episodes per alarm type (open or cleared, how long, how often). Alarms that need no
-visit (empty pipe, low temperature, a temporary error on its own) and episodes that cleared by themselves are
-suppressed. Every open episode at a premise is weighted by severity, duration and recurrence into one visit
-score, so one visit fixes everything at the premise. Visits are grouped by zone, and SAP notification outcomes
-show which work ended "no fault found".
+Decides which premises a field crew should visit today, and what to do there.
 
-ENHANCEMENTS (MoM 1.3 + BRD):
-  · Linked to A4 meter health & replacement urgency via signal table (`a4_meter_signals`)
-  · Linked to A5 reverse-flow revenue assurance via signal table (`a5_reverse_flow_signals`)
-  · Hardware failures → P1 priority (meter may be non-functional)
-  · Business rules + meter condition + replacement urgency → P1/P2/P3 tiers
-  · Communication failures (Gateway/SIM/GSM/Meter Communication) added as alarm class
-  · Per-meter previous maintenance history from SAP notifications (join by contract account)
-  · Active-account status filter from `activeaccountupd-2026` (skip moved-out premises)
-  · Region name from `activeaccountupd-2026` for better zone grouping
-  · A4/A5 signals are no-op-safe — A6 keeps running on its own weights if either is absent
-
-Attach (MCP servers): "Elastic Search - HES"   (optional: "Elastic Search - Water Alarm")
-Indices:              wm_alarm-*, ami-wat-daily-readings, sap-qa-crm-viqmel-notifications,
-                      activeaccountupd-2026, a4_meter_signals (optional), a5_reverse_flow_signals (optional)
-Schedule:             daily 06:45 Asia/Dubai
+ENHANCEMENTS:
+  · Linked to A4 meter health & A5 reverse-flow signals (no-op safe)
+  · P1/P2/P3 priority tiers with A4/A5 multipliers
+  · Communication alarm class (Gateway/SIM/GSM/Meter Communication)
+  · SAP notification maintenance history per meter
+  · Active-account filter (activeaccountupd-2026.Status)
+  · Rep.detail drill-downs for every KPI (View list + CSV)
 """
+# ═══════════════════════════════ CONFIGURATION ═══════════════════════════════
+
 AGENT_DIR = "A6_field_visit_prioritiser"
 AGENT_TITLE = "Field Visit Prioritiser"
 ROLE = "the field visit planner for Field Operations and the AMI team"
 LLM_MODEL = "dgx-instruct"
 
-# ── Data sources ──
 SERVER_KEYWORDS = ("HES",)
 ALARM_SERVER_KEYWORDS = ("HES", "Water Alarm")
 INDEX_ALARM = "wm_alarm-*"
@@ -37,31 +25,31 @@ INDEX_READS = "ami-wat-daily-readings"
 INDEX_NOTIF = "sap-qa-crm-viqmel-notifications"
 INDEX_ACCOUNTS = "activeaccountupd-2026"
 
-# ── A4 + A5 signal feeds (optional; degrade to no-op when absent) ──
+# A4 + A5 signal feeds (optional; degrade to no-op)
 SIGNALS_INDEX_A4 = "a4_meter_signals"
 SIGNALS_INDEX_A5 = "a5_reverse_flow_signals"
 SIGNALS_ENABLED = True
 SIGNALS_MAX_AGE_DAYS = 14
 
-# ── Priority tiers (MoM 1.3: immediate vs schedulable later) ──
+# Priority tiers
 VISIT_PRIORITY_P1 = 20.0
 VISIT_PRIORITY_P2 = 10.0
 VISIT_PRIORITY_P3 = 6.0
 
-# ── A4 signal multipliers ──
+# A4 signal multipliers
 SIGNAL_BOOST_HIGH_RISK = 1.5
 SIGNAL_BOOST_FAILED = 2.0
 SIGNAL_BOOST_BATTERY_LOW = 1.2
 SIGNAL_TIMELINE_P1 = ("Overdue — replace now", "0–30 days")
 SIGNAL_TIMELINE_P2 = ("30–90 days",)
 
-# ── A5 signal multipliers (reverse-flow revenue assurance) ──
-A5_BOOST_VIOLATION_Z9 = 2.0          # direct violation evidence
-A5_BOOST_POSSIBLE_TAMPER = 1.5       # tampering / reverse-flow tamper
-A5_BOOST_MISSING_NRV = 1.2           # reverse-flow but no tamper signal
-A5_BOOST_AED_PER_100 = 0.05          # +5% per 100 AED of violation amount (capped)
+# A5 signal multipliers
+A5_BOOST_VIOLATION_Z9 = 2.0
+A5_BOOST_POSSIBLE_TAMPER = 1.5
+A5_BOOST_MISSING_NRV = 1.2
+A5_BOOST_AED_PER_100 = 0.05
 
-# ── Account status (from activeaccountupd-2026) ──
+# Account status
 ACC_FIELD_METER = "MeterNumber"
 ACC_FIELD_ACCT = "AccountNumber"
 ACC_FIELD_STATUS = "Status"
@@ -71,7 +59,7 @@ ACC_FIELD_DISTRICT = "District"
 ACC_FIELD_PREMISE = "PremiseTypeEN"
 ACC_BATCH = 500
 
-# ── Alarm classes (phrases on AlarmDescription), the work each needs on site, and severity weight ──
+# Alarm classes
 ALARM_PHRASES = {
     "Burst pipe": ["burst"], "Overflow": ["overflow"], "Leak": ["leak"], "Tampering": ["tamper", "tampering"],
     "Reverse flow": ["reverse flow"], "Hardware failure": ["hardware failure", "permanent error"],
@@ -110,51 +98,47 @@ FLOW = {
  "sources": [
   ["HES", "wm_alarm-*", "Water-meter alarms"],
   ["HES", "ami-wat-daily-readings", "Zone and district per meter"],
-  ["SAP", "sap-qa-crm-viqmel-notifications", "Work-order outcomes + per-meter maintenance history"],
-  ["HES", "activeaccountupd-2026", "Account status, region, move-out date"],
-  ["HES", "a4_meter_signals", "Meter health & replacement urgency (optional)"],
-  ["HES", "a5_reverse_flow_signals", "Reverse-flow revenue assurance signals (optional)"],
+  ["SAP", "sap-qa-crm-viqmel-notifications", "Work-order outcomes + maintenance history"],
+  ["HES", "activeaccountupd-2026", "Account status, region"],
+  ["HES", "a4_meter_signals", "Meter health (optional)"],
+  ["HES", "a5_reverse_flow_signals", "Reverse-flow signals (optional)"],
  ],
  "steps": [
-  "Group each meter's alarms into episodes: open or cleared, duration, recurrence",
-  "Suppress no-action alarms and episodes that cleared by themselves",
-  "Score each premise from its open episodes by severity, duration and recurrence",
-  "Read A4's signal table (health + replacement urgency) and A5's reverse-flow signals (optional)",
-  "Read active account status — suppress moved-out premises",
-  "Read SAP notifications for previous inspection history per meter",
-  "Apply A4/A5 multipliers and timeline bands to the visit score, tag P1/P2/P3",
-  "One visit per premise with all its work, grouped by zone/region",
-  "Show work-order outcomes to tune the weights",
+  "Group each meter's alarms into episodes",
+  "Score each premise from open episodes",
+  "Read A4 + A5 signals (optional)",
+  "Filter moved-out accounts (activeaccountupd-2026.Status)",
+  "Apply multipliers and timeline bands; tag P1/P2/P3",
+  "One visit per premise with all its work, grouped by zone",
  ],
  "outputs": [
-  "Daily visit list email — ranked with P1/P2/P3 + priority column",
-  "Dashboard KPIs and charts",
-  "Priority breakdown: immediate attention vs schedulable later",
-  "Previous inspection history per meter",
+  "Daily visit list email (Field Operations, AMI)",
+  "Dashboard KPIs, charts, drill-down lists",
+  "Priority breakdown P1/P2/P3",
  ]
 }
 
 # ==LOGIC==
+
 def _s(v):
-    """Return value as string, or None if empty/None."""
     return None if v in (None, "") else str(v)
 
-def _weights() -> dict:
+def _weights():
     return {"Burst pipe": WEIGHT_BURST, "Overflow": WEIGHT_OVERFLOW, "Tampering": WEIGHT_TAMPER,
             "Reverse flow": WEIGHT_REVERSE, "Hardware failure": WEIGHT_HARDWARE, "Leak": WEIGHT_LEAK,
             "Air in pipe": WEIGHT_AIR, "Battery low": WEIGHT_BATTERY, "Temperature error": WEIGHT_TEMPERATURE,
             "Temporary error": WEIGHT_TEMPORARY, "Communication": WEIGHT_COMMUNICATION}
 
-def _phrases(field: str, phrases) -> dict:
+def _phrases(field, phrases):
     return {"bool": {"should": [{"match_phrase": {field: p}} for p in phrases], "minimum_should_match": 1}}
 
-def _meta(bucket) -> dict:
+def _meta(bucket):
     return (docs({"hits": (bucket.get("meta") or {}).get("hits", {})}) or [{}])[0]
 
 def _dt(node):
     return parse_dt((node or {}).get("value_as_string") or (node or {}).get("value"))
 
-def visit_score(episodes: dict) -> tuple:
+def visit_score(episodes):
     w = _weights()
     score, work, why = 0.0, [], []
     open_eps = {c: e for c, e in episodes.items() if e["open"] and c in w}
@@ -168,36 +152,20 @@ def visit_score(episodes: dict) -> tuple:
         score = min(score, VISIT_MIN_SCORE - 0.1)
     return round(score, 1), work, why
 
-# ── A4 → A6 signal consumption ──
-
 def _load_a4_signals(es, msns):
-    """Read A4's signal table by MSN. Returns {msn: {...}}. Empty dict if index is absent."""
     if not SIGNALS_ENABLED or not msns:
         return {}
     out = {}
-    source_fields = [
-        "msn", "risk", "score", "timeline", "timeline_band",
-        "failed", "battery_low", "brand", "model", "run_at"
-    ]
+    source_fields = ["msn", "risk", "score", "timeline", "timeline_band",
+                     "failed", "battery_low", "brand", "model", "run_at"]
     for i in range(0, len(msns), 500):
         part = [str(m) for m in msns[i:i + 500]]
         query = {
             "size": 0,
             "query": {"bool": {"filter": [{"terms": {"msn.keyword": part}}]}},
-            "aggs": {
-                "m": {
-                    "terms": {"field": "msn.keyword", "size": len(part)},
-                    "aggs": {
-                        "top": {
-                            "top_hits": {
-                                "size": 1,
-                                "sort": [{"run_at": "desc"}],
-                                "_source": source_fields
-                            }
-                        }
-                    }
-                }
-            }
+            "aggs": {"m": {"terms": {"field": "msn.keyword", "size": len(part)},
+                           "aggs": {"top": {"top_hits": {"size": 1, "sort": [{"run_at": "desc"}],
+                                                          "_source": source_fields}}}}}
         }
         r = es.try_search(SIGNALS_INDEX_A4, query)
         if r is None:
@@ -214,33 +182,19 @@ def _load_a4_signals(es, msns):
     return out
 
 def _load_a5_signals(es, msns):
-    """Read A5's reverse-flow signal table by MSN. Returns {msn: {...}}. Empty dict if index is absent."""
     if not SIGNALS_ENABLED or not msns:
         return {}
     out = {}
-    source_fields = [
-        "msn", "cause", "account_status", "scenario", "m3_at_risk",
-        "aed_at_risk", "sap_violation", "sap_inspection", "run_at"
-    ]
+    source_fields = ["msn", "cause", "account_status", "scenario", "m3_at_risk",
+                     "aed_at_risk", "sap_violation", "sap_inspection", "run_at"]
     for i in range(0, len(msns), 500):
         part = [str(m) for m in msns[i:i + 500]]
         query = {
             "size": 0,
             "query": {"bool": {"filter": [{"terms": {"msn.keyword": part}}]}},
-            "aggs": {
-                "m": {
-                    "terms": {"field": "msn.keyword", "size": len(part)},
-                    "aggs": {
-                        "top": {
-                            "top_hits": {
-                                "size": 1,
-                                "sort": [{"run_at": "desc"}],
-                                "_source": source_fields
-                            }
-                        }
-                    }
-                }
-            }
+            "aggs": {"m": {"terms": {"field": "msn.keyword", "size": len(part)},
+                           "aggs": {"top": {"top_hits": {"size": 1, "sort": [{"run_at": "desc"}],
+                                                          "_source": source_fields}}}}}
         }
         r = es.try_search(SIGNALS_INDEX_A5, query)
         if r is None:
@@ -257,7 +211,6 @@ def _load_a5_signals(es, msns):
     return out
 
 def _signal_multiplier(sig, a5sig=None):
-    """(multiplier, reasons) from A4 + A5 signals. 1.0 when no signal or no rule applies."""
     mult, why = 1.0, []
     if sig:
         if sig.get("failed") == "Y":
@@ -290,7 +243,6 @@ def _signal_multiplier(sig, a5sig=None):
     return round(mult, 2), why
 
 def _visit_priority(score, sig=None, a5sig=None):
-    """P1 today / P2 this week / P3 scheduled — MoM 1.3."""
     if sig and sig.get("failed") == "Y":
         return "P1"
     tb = (sig or {}).get("timeline_band") or ""
@@ -310,11 +262,7 @@ def _visit_priority(score, sig=None, a5sig=None):
         return "P3"
     return "P3"
 
-# ── Account status from activeaccountupd-2026 ──
-
 def _load_accounts(es, msns):
-    """Read Status, MoveOutDate, RegionName, District, PremiseTypeEN, AccountNumber from
-    activeaccountupd-2026 keyed on MeterNumber = MSN."""
     if not msns:
         return {}
     out = {}
@@ -325,20 +273,9 @@ def _load_accounts(es, msns):
         query = {
             "size": 0,
             "query": {"bool": {"filter": [{"terms": {ACC_FIELD_METER: part}}]}},
-            "aggs": {
-                "m": {
-                    "terms": {"field": ACC_FIELD_METER, "size": len(part)},
-                    "aggs": {
-                        "top": {
-                            "top_hits": {
-                                "size": 1,
-                                "sort": [{"SyncDate": "desc"}],
-                                "_source": src_fields
-                            }
-                        }
-                    }
-                }
-            }
+            "aggs": {"m": {"terms": {"field": ACC_FIELD_METER, "size": len(part)},
+                           "aggs": {"top": {"top_hits": {"size": 1, "sort": [{"SyncDate": "desc"}],
+                                                          "_source": src_fields}}}}}
         }
         r = es.try_search(INDEX_ACCOUNTS, query)
         if r is None:
@@ -361,10 +298,7 @@ def _account_suppressed(acct):
         return True
     return False
 
-# ── Per-meter maintenance history from SAP notifications ──
-
 def _load_maintenance_history(es, accounts):
-    """Read SAP notifications keyed on ZZCONACNO → count of past notifications + last date."""
     if not accounts:
         return {}
     out = {}
@@ -375,25 +309,17 @@ def _load_maintenance_history(es, accounts):
         query = {
             "size": 0,
             "query": {"bool": {"filter": [{"terms": {"ZZCONACNO.keyword": part}}]}},
-            "aggs": {
-                "a": {
-                    "terms": {"field": "ZZCONACNO.keyword", "size": len(part)},
-                    "aggs": {
-                        "last": {"max": {"field": "ERDAT"}},
-                        "n": {"value_count": {"field": "ERDAT"}},
-                        "z9": {"filter": {"bool": {"should": [
-                            {"term": {"QMART.keyword": "Z9"}},
-                            {"term": {"QMART.keyword": "z9"}},
-                            {"match_phrase": {"QMART": "Z9"}}
-                        ]}}},
-                        "zm": {"filter": {"bool": {"should": [
-                            {"term": {"QMART.keyword": "ZM"}},
-                            {"term": {"QMART.keyword": "zm"}},
-                            {"match_phrase": {"QMART": "ZM"}}
-                        ]}}}
-                    }
-                }
-            }
+            "aggs": {"a": {"terms": {"field": "ZZCONACNO.keyword", "size": len(part)},
+                           "aggs": {"last": {"max": {"field": "ERDAT"}},
+                                    "n": {"value_count": {"field": "ERDAT"}},
+                                    "z9": {"filter": {"bool": {"should": [
+                                        {"term": {"QMART.keyword": "Z9"}},
+                                        {"match_phrase": {"QMART": "Z9"}}
+                                    ]}}},
+                                    "zm": {"filter": {"bool": {"should": [
+                                        {"term": {"QMART.keyword": "ZM"}},
+                                        {"match_phrase": {"QMART": "ZM"}}
+                                    ]}}}}}}
         }
         r = es.try_search(INDEX_NOTIF, query)
         if r is None:
@@ -437,7 +363,8 @@ def build(servers):
     any_actionable = {"bool": {"should": list(actionable.values()), "minimum_should_match": 1}}
 
     def q_overview():
-        return alarm_es.search(INDEX_ALARM, {"size": 0, "track_total_hits": True, "query": {"bool": {"filter": [win]}},
+        return alarm_es.search(INDEX_ALARM, {"size": 0, "track_total_hits": True,
+                                             "query": {"bool": {"filter": [win]}},
                                              "aggs": {"meters": {"cardinality": {"field": f_msn, "precision_threshold": 40000}},
                                                       "act": {"filter": any_actionable,
                                                               "aggs": {"n": {"cardinality": {"field": f_msn, "precision_threshold": 40000}}}},
@@ -458,38 +385,35 @@ def build(servers):
     def q_outcomes():
         return es.try_search(INDEX_NOTIF, {"size": 0, "aggs": {
             "code": {"terms": {"field": "CODINGCODE_TEXT.keyword", "size": 12}},
-            "status": {"terms": {"field": "NOTIFSTAT.keyword", "size": 8}}}})
+            "status": {"terms": {"field": "NOTIFSTAT", "size": 8}}}})
 
     res = run_parallel({"alarm overview": q_overview, "meter episodes": q_meters,
                         "work-order outcomes": q_outcomes}, rep)
     mb = buckets(agg(res.get("meter episodes") or {}, "m"))
     n_actionable = int(val(agg(res.get("alarm overview") or {}, "act", "n"), 0) or 0)
     if n_actionable > METERS_SCANNED:
-        rep.issue(f"{fmt_num(n_actionable)} meters raised an actionable alarm in {EPISODE_WINDOW_DAYS} days; only the "
-                  f"{fmt_num(METERS_SCANNED)} with the latest alarms were scored. Raise METERS_SCANNED to score them all.")
+        rep.issue(f"{fmt_num(n_actionable)} meters raised an actionable alarm in {EPISODE_WINDOW_DAYS} days; "
+                  f"only the {fmt_num(METERS_SCANNED)} with the latest alarms were scored.")
 
     ids = [str(b["key"]) for b in mb]
 
-    # ── A4 + A5 signal feeds (optional) ──
     a4_signals = _load_a4_signals(es, ids)
     a5_signals = _load_a5_signals(es, ids)
     if a4_signals:
-        decision("A4 signals loaded", f"{len(a4_signals)} of {len(ids)} scan meters matched {SIGNALS_INDEX_A4}")
+        decision("A4 signals loaded", f"{len(a4_signals)} of {len(ids)} meters matched {SIGNALS_INDEX_A4}")
     elif SIGNALS_ENABLED:
         rep.issue(f"A4 signal index {SIGNALS_INDEX_A4} is empty or not readable: visits use A6's own weights only.")
     if a5_signals:
-        decision("A5 signals loaded", f"{len(a5_signals)} of {len(ids)} scan meters matched {SIGNALS_INDEX_A5}")
+        decision("A5 signals loaded", f"{len(a5_signals)} of {len(ids)} meters matched {SIGNALS_INDEX_A5}")
     else:
         decision("A5 signals", f"{SIGNALS_INDEX_A5} not available — no reverse-flow multipliers applied")
 
-    # ── Active account status ──
     accounts = _load_accounts(es, ids)
     if accounts:
-        decision("active accounts loaded", f"{len(accounts)} of {len(ids)} scan meters matched {INDEX_ACCOUNTS}")
+        decision("active accounts loaded", f"{len(accounts)} of {len(ids)} meters matched {INDEX_ACCOUNTS}")
     else:
         rep.issue(f"{INDEX_ACCOUNTS} not readable or empty: moved-out filter not applied.")
 
-    # ── Per-meter maintenance history ──
     contract_accounts = list({str(_s(_meta(b).get("ContractAccount"))) for b in mb if _meta(b).get("ContractAccount")})
     maint_history = _load_maintenance_history(es, contract_accounts)
     if maint_history:
@@ -505,7 +429,6 @@ def build(servers):
         if _account_suppressed(acct):
             suppressed_accounts += 1
             continue
-
         eps = {}
         for x in buckets(b.get("cls")):
             if not x.get("doc_count"):
@@ -545,13 +468,12 @@ def build(servers):
 
     if suppressed_accounts:
         decision("moved-out accounts suppressed",
-                 f"{suppressed_accounts} alarmed meters were INACTIVE/DISCONNECTED or past MoveOutDate and were excluded")
+                 f"{suppressed_accounts} INACTIVE/DISCONNECTED or past MoveOutDate suppressed")
 
     for key in [k for k, p in premises.items() if p["score"] < VISIT_MIN_SCORE]:
         suppressed_n += len(premises.pop(key)["meters"])
     visits = sorted(premises.values(), key=lambda p: -p["score"])
 
-    # ── Priority tagging ──
     for p in visits:
         first_msn = p["meters"][0] if p["meters"] else None
         p["priority"] = _visit_priority(p["score"],
@@ -561,7 +483,6 @@ def build(servers):
     decision("visit threshold", f"{len(visits)} premises reach a visit score of {VISIT_MIN_SCORE:g}; "
                                 f"{suppressed_n} alarmed meters stay below it")
 
-    # ── Zone per meter from reads (fallback to account RegionName, then SupFuncLoc) ──
     zone = {}
     ids_visit = [mm for p in visits[:LIST_LIMIT * 2] for mm in p["meters"]]
     if ids_visit:
@@ -580,6 +501,7 @@ def build(servers):
 
     crit = [p for p in visits if any(w_ in p["work"] for w_ in ("Attend burst", "Check overflow"))]
 
+    # ── Section 1 — visits ranked ──
     rows = []
     for i, p in enumerate(visits[:LIST_LIMIT]):
         acct = p.get("acct") or {}
@@ -598,12 +520,8 @@ def build(servers):
                           "Score", "Open alarms", "Work on site", "Past notif", "Last notif"],
                          rows, LIST_LIMIT, len(visits))
                 + f"\n\n_Priority: P1 today, P2 this week, P3 scheduled. Score = A6 episode score × "
-                  f"A4 multiplier (high-risk {SIGNAL_BOOST_HIGH_RISK:g}×, failed {SIGNAL_BOOST_FAILED:g}×, "
-                  f"battery-low {SIGNAL_BOOST_BATTERY_LOW:g}×) × A5 multiplier (Z9 {A5_BOOST_VIOLATION_Z9:g}×, "
-                  f"tamper {A5_BOOST_POSSIBLE_TAMPER:g}×, NRV {A5_BOOST_MISSING_NRV:g}×, +AED). "
-                  f"A4 signal: {len(a4_signals)} meters; A5 signal: {len(a5_signals)} meters._")
+                  f"A4 multiplier × A5 multiplier. Visit at {VISIT_MIN_SCORE:g}+._")
 
-    # Priority tier breakdown
     by_pri = {}
     for p in visits:
         by_pri.setdefault(p["priority"], []).append(p)
@@ -613,8 +531,7 @@ def build(servers):
                     ["P2", fmt_num(len(by_pri.get("P2", []))), "this week — score 10–19, A4 timeline 30–90d, or A5 tamper"],
                     ["P3", fmt_num(len(by_pri.get("P3", []))), "scheduled — score 6–9"]]
         rep.section("2b. Visits by priority tier",
-                    md_table(["Tier", "Visits", "Definition"], pri_rows)
-                    + "\n\n_Priority combines A6's episode score with A4's health signal and A5's reverse-flow signal._")
+                    md_table(["Tier", "Visits", "Definition"], pri_rows))
         rep.chart("Visits by priority tier", "bar",
                   [(t, len(by_pri.get(t, []))) for t in ("P1", "P2", "P3")], y="Visits")
 
@@ -633,11 +550,10 @@ def build(servers):
         mid = ds[len(ds) // 2] if ds else None
         b = next((x for x in buckets(agg(ov, "cls")) if x["key"] == c), {})
         erows.append([c, fmt_num(sub(b, "m", 0) if b else 0), fmt_num(len(ds)),
-                      fmt_num(mid, 1) if mid is not None else "—", "no visit" if c in NO_ACTION else WORK.get(c, "signal only")])
+                      fmt_num(mid, 1) if mid is not None else "—",
+                      "no visit" if c in NO_ACTION else WORK.get(c, "signal only")])
     rep.section(f"3. Alarm episodes ({EPISODE_WINDOW_DAYS} days)",
-                md_table(["Alarm class", "Meters alarmed", "Episodes on scored meters", "Median episode (days)", "On site"], erows)
-                + f"\n\n_{fmt_num(suppressed_n)} alarmed meters stay below the visit score and {fmt_num(self_cleared)} "
-                  f"episodes cleared by themselves within {SELF_CLEARED_DAYS} days: no visit for them._")
+                md_table(["Alarm class", "Meters alarmed", "Episodes on scored meters", "Median episode (days)", "On site"], erows))
     rep.chart("Visits vs suppressed", "donut", [("Visit", len(visits)), ("Below visit score", suppressed_n)])
 
     out = res.get("work-order outcomes")
@@ -648,9 +564,77 @@ def build(servers):
         rep.section("4. Work-order outcomes (SAP notifications)",
                     md_table(["Outcome code", "Notifications"], [[k, fmt_num(n)] for k, n in codes])
                     + (f"\n\n_No fault found: {fmt_pct(nff / tot * 100)} of coded outcomes._" if tot else ""))
-    else:
-        rep.issue(f"{INDEX_NOTIF} not readable: visit outcomes not shown.")
 
+    # ── Drill-downs (NEW — for View list) ──
+    dcols = ["#", "Priority", "Meter(s)", "Contract account", "Premise type", "Zone/Region",
+             "Score", "Open alarms", "Work on site", "Past notif", "Last notif"]
+
+    def drow(p, idx):
+        acct = p.get("acct") or {}
+        ca = str(p["meta"].get("ContractAccount") or acct.get("AccountNumber") or "—")
+        maint = maint_history.get(ca) or {}
+        return [idx, p["priority"], ", ".join(p["meters"][:3]), ca,
+                p["meta"].get("PremiseType") or acct.get("PremiseTypeEN"),
+                p["zone"], p["score"],
+                "; ".join(p["why"][:4]), "; ".join(p["work"]),
+                f"{maint.get('count', 0)}" if maint else "0",
+                fmt_dt(maint.get("last"), False) if maint and maint.get("last") else "—"]
+
+    # KPI: Visits today — all visits
+    rep.detail("visits", "Visits today — all", dcols,
+               [drow(p, i + 1) for i, p in enumerate(visits)],
+               total=len(visits),
+               note="All premises that reach the visit score threshold today.")
+
+    # KPI: Burst / overflow visits — critical ones
+    rep.detail("critical_visits", "Burst / overflow visits", dcols,
+               [drow(p, i + 1) for i, p in enumerate(crit)],
+               total=len(crit),
+               note="Premises with a burst pipe or overflow alarm — attend first.")
+
+    # KPI: P1 visits
+    rep.detail("visits_p1", "P1 visits — today", dcols,
+               [drow(p, i + 1) for i, p in enumerate(by_pri.get("P1", []))],
+               total=len(by_pri.get("P1", [])))
+
+    # KPI: P2 / P3 visits (bonus)
+    rep.detail("visits_p2", "P2 visits — this week", dcols,
+               [drow(p, i + 1) for i, p in enumerate(by_pri.get("P2", []))],
+               total=len(by_pri.get("P2", [])))
+    rep.detail("visits_p3", "P3 visits — scheduled", dcols,
+               [drow(p, i + 1) for i, p in enumerate(by_pri.get("P3", []))],
+               total=len(by_pri.get("P3", [])))
+
+    # KPI: Alarmed meters with no visit — suppressed
+    # We need the list of alarmed meters below the visit threshold
+    suppressed_meters = []
+    for b in mb:
+        k = str(b["key"])
+        in_visit = any(k in p["meters"] for p in visits)
+        if not in_visit:
+            m = _meta(b)
+            acct = accounts.get(k) or {}
+            suppressed_meters.append([k, _s(m.get("ContractAccount")), _s(m.get("PremiseType")),
+                                      _s(acct.get("RegionName")), int(b["doc_count"])])
+    rep.detail("suppressed", "Alarmed meters with no visit", 
+               ["Meter (MSN)", "Contract account", "Premise type", "Region", "Alarms (30 d)"],
+               suppressed_meters, total=len(suppressed_meters),
+               note="Alarmed meters that stay below the visit threshold — no crew needed.")
+
+    # KPI: Meters alarmed (30 d) — all alarmed meters
+    alarmed_meters = []
+    for b in mb:
+        m = _meta(b)
+        k = str(b["key"])
+        acct = accounts.get(k) or {}
+        alarmed_meters.append([k, _s(m.get("ContractAccount")), _s(m.get("PremiseType")),
+                               _s(acct.get("RegionName")), int(b["doc_count"])])
+    rep.detail("alarmed", f"Meters alarmed ({EPISODE_WINDOW_DAYS} d)",
+               ["Meter (MSN)", "Contract account", "Premise type", "Region", "Alarms (30 d)"],
+               alarmed_meters, total=len(alarmed_meters),
+               note="All meters with an actionable alarm in the last 30 days.")
+
+    # ── KPIs ──
     funnel("Alarms in the last 30 days", total_hits(ov), "all wm_alarm-* alarms", "alarms")
     funnel("Meters with any alarm", alarmed, "distinct meters (MSN)", "meters")
     funnel("Meters with actionable alarms", len(mb), f"empty pipe and low temp left out; latest {METERS_SCANNED} scanned", "meters")

@@ -1,7 +1,7 @@
 """
 A5 · Reverse-Flow Revenue Assurance — Code-mode agent.
 
-Ranks premises with reverse-flow alarms by the water volume at risk and sends each to the right fix. 
+Ranks premises with reverse-flow alarms by the water volume at risk and sends each to the right fix.
 Every meter with REVERSE FLOW alarms in the last 90 days is first classified by account status
 (from `activeaccountupd-2026`), then by cause, then by scenario.
 
@@ -25,37 +25,37 @@ LLM_MODEL = "dgx-instruct-strict"
 SERVER_KEYWORDS = ("HES",)
 ALARM_SERVER_KEYWORDS = ("HES", "Water Alarm")
 INDEX_ALARM = "wm_alarm-*"
-INDEX_READS = "ami_tra-2026"
+INDEX_READS = "ami_tra-2026"          # explicit index name (ami_tra-* wildcard may not expand on Serverless)
 INDEX_ACCOUNTS = "activeaccountupd-2026"
 INDEX_NOTIF = "sap-qa-crm-viqmel-notifications"
-F_READ_METER = "DeviceID.keyword"
+
+# ── Reads index field names (DeviceID is keyword directly, no .keyword) ──
+F_READ_METER = "DeviceID"
 F_READ_AT = "valdt"
 F_READ_VALUE = "Amount"
 READS_BATCH = 40
 MIN_READ_SPAN_DAYS = 7
 
 # ── Account-status lookup (activeaccountupd-2026) ──
-ACC_FIELD_METER = "MeterNumber"          # was: "MeterNumber.keyword"
-ACC_FIELD_ACCT = "AccountNumber.keyword"
-ACC_FIELD_STATUS = "Status.keyword"
+ACC_FIELD_METER = "MeterNumber"        # keyword directly — no .keyword
+ACC_FIELD_ACCT = "AccountNumber"
+ACC_FIELD_STATUS = "Status"
 ACC_FIELD_MOVEOUT = "MoveOutDate"
-ACC_FIELD_REGION = "RegionName.keyword"
-ACC_FIELD_DISTRICT = "District.keyword"
-ACC_FIELD_PREMISE = "PremiseTypeEN.keyword"
-ACC_FIELD_CLASS = "AccountClass.keyword"
+ACC_FIELD_REGION = "RegionName"
+ACC_FIELD_DISTRICT = "District"
+ACC_FIELD_PREMISE = "PremiseTypeEN"
+ACC_FIELD_CLASS = "AccountClass"
 ACC_BATCH = 500
 
-# ── SAP notification lookup (QMART=Z9 violation, QMART=ZM meter inspection) ──
+# ── SAP notification lookup ──
 SAP_NOTIF_ENABLED = True
 SAP_FIELD_ACCT = "ZZCONACNO.keyword"
 SAP_FIELD_QMART = "QMART.keyword"
 SAP_FIELD_QMCOD = "QMCOD.keyword"
 SAP_FIELD_STATUS = "NOTIFSTAT.keyword"
 SAP_FIELD_CREATED = "ERDAT"
-SAP_FIELD_DONE = "is_completed"
-SAP_FIELD_RESOLUTION = "Resolution-days"
-SAP_QMART_VIOLATION = "Z9"         # violation / tampering
-SAP_QMART_INSPECTION = "ZM"        # meter inspection / replacement
+SAP_QMART_VIOLATION = "Z9"
+SAP_QMART_INSPECTION = "ZM"
 SAP_BATCH = 500
 
 # ── Alarm classes ──
@@ -71,39 +71,27 @@ LIST_LIMIT = 40
 STALE_AFTER_HOURS = 48
 
 # ── Tariff for violation amount (AED per m³) ──
-# Placeholders — confirm with Finance. Empty dict = amount not shown.
 TARIFF_AED_PER_M3 = {
     "Flat": 5.0, "Villa": 6.0, "Commercial": 8.0, "Farm / Rest House": 4.0,
 }
 
-# ── Multi-window volume at risk: (name, window_days, min_span_days) ──
 VOL_WINDOWS = [("30_days", 30, 7), ("14_days", 14, 7), ("last_week", 7, 5), ("yesterday", 1, 0.5)]
 VOL_BASELINE_MIN_DAYS = 7
 WINDOW_LABEL = {"30_days": "last 30 days", "14_days": "last 14 days",
                 "last_week": "last 7 days", "yesterday": "yesterday"}
 
-# ── Meter type and manufacturer proxy ──
 MTYPE_FIELD = "MaterialCode"
 USN_FIELD = "USN"
 MFG_PREFIX_LEN = 3
 BREAKDOWN_TOP = 8
 
-# ── Hour-of-day ──
 HOUR_BUCKET_DAYS = 30
 HOUR_FLAT_RATIO = 1.2
 HOUR_TOP_N = 3
 
-# ── Case investigation (shadow mode) ──
-INVESTIGATE_CASES = 15
-INVESTIGATE_STEPS = 4
-INVESTIGATE_PARALLEL = 4
-INVESTIGATE_RESERVE_S = 40
-PATTERN_HOURLY_DAYS = 10
-NEIGHBOUR_RADIUS_M = 300
-NEIGHBOUR_MIN_METERS = 3
-NEIGHBOUR_MIN_SHARE_PCT = 30
-VACANT_MAX_M3_DAY = 0.02
-CASES_KEPT = 5000
+CONSUMPTION_ZERO_M3 = 0.02
+CONSUMPTION_FLAT_M3 = 0.10
+CONSUMPTION_HIGH_MULT = 1.3
 
 # ── Classification enums ──
 CAUSE_NRV = "Missing NRV"
@@ -126,16 +114,12 @@ SCEN_MOVED_OUT = "Moved-out with reverse flow"
 SCEN_ACTIVE = "Active with reverse flow"
 SCEN_UNKNOWN = "Unknown"
 
-CONSUMPTION_ZERO_M3 = 0.02
-CONSUMPTION_FLAT_M3 = 0.10
-CONSUMPTION_HIGH_MULT = 1.3
-
 FLOW = {
  "sources": [
   ["HES", "wm_alarm-*", "Reverse-flow, tampering, leakage alarms"],
-  ["HES", "ami_tra-*", "Hourly register reads: consumption and location per meter"],
-  ["HES", "activeaccountupd-2026", "Account status (Active / Inactive), move-out date, region, district"],
-  ["SAP", "sap-qa-crm-viqmel-notifications", "Violation (QMART=Z9) and inspection/replacement (QMART=ZM) outcomes"],
+  ["HES", "ami_tra-2026", "Register reads: consumption and location per meter"],
+  ["HES", "activeaccountupd-2026", "Account status (Active/Inactive), move-out date, region, district"],
+  ["SAP", "sap-qa-crm-viqmel-notifications", "Violation (QMART=Z9) and inspection/replacement (QMART=ZM)"],
  ],
  "steps": [
   "Find every meter with reverse-flow alarms in the last 90 days",
@@ -144,7 +128,6 @@ FLOW = {
   "Inactive: check consumption, possible tampering (Z9), leakage present or not",
   "Estimate volume at risk and violation amount (AED) from the drop in daily consumption",
   "Rank premises by violation amount / volume at risk with the action for each",
-  "Investigate the top premises: model picks evidence, code checks its verdict (shadow mode)",
  ],
  "outputs": [
   "Revenue assurance list email (Revenue Protection, Meter Services)",
@@ -208,11 +191,9 @@ def _day(bucket):
         dt = parse_dt(bucket.get("key"))
         return dt.astimezone(TZ).date() if dt else None
 
-# ── Account status, consumption activity, scenario ──
-
 def _load_accounts(es, msns):
     """Read Status, MoveOutDate, RegionName, District, PremiseTypeEN, AccountClass from
-    activeaccountupd-2026 keyed on MeterNumber.keyword = MSN."""
+    activeaccountupd-2026 keyed on MeterNumber = MSN."""
     if not msns:
         return {}
     out = {}
@@ -243,7 +224,8 @@ def _load_accounts(es, msns):
     return out
 
 def _load_sap_notifs(es, accounts):
-    """Read SAP notifications for the given contract accounts. Returns {account: {"violation": count, "inspection": count, "open": count, "completed": count, "notifs": [...]}}."""
+    """Read SAP notifications for the given contract accounts.
+    Case-insensitive QMART filter (Z9 / ZM with both cases)."""
     if not accounts or not SAP_NOTIF_ENABLED:
         return {}
     out = {}
@@ -258,8 +240,18 @@ def _load_sap_notifs(es, accounts):
                 "a": {
                     "terms": {"field": SAP_FIELD_ACCT, "size": len(part)},
                     "aggs": {
-                        "z9": {"filter": {"term": {SAP_FIELD_QMART: SAP_QMART_VIOLATION}}},
-                        "zm": {"filter": {"term": {SAP_FIELD_QMART: SAP_QMART_INSPECTION}}},
+                        "z9": {"filter": {"bool": {"should": [
+                            {"term": {SAP_FIELD_QMART: "Z9"}},
+                            {"term": {SAP_FIELD_QMART: "z9"}},
+                            {"match_phrase": {"QMART": "Z9"}},
+                            {"match_phrase": {"QMART": "z9"}},
+                        ]}}},
+                        "zm": {"filter": {"bool": {"should": [
+                            {"term": {SAP_FIELD_QMART: "ZM"}},
+                            {"term": {SAP_FIELD_QMART: "zm"}},
+                            {"match_phrase": {"QMART": "ZM"}},
+                            {"match_phrase": {"QMART": "zm"}},
+                        ]}}},
                         "open": {"filter": {"term": {"is_open": True}}},
                         "done": {"filter": {"term": {"is_completed": True}}},
                         "top": {"top_hits": {"size": 5, "sort": [{SAP_FIELD_CREATED: "desc"}],
@@ -309,12 +301,8 @@ def _consumption_activity(before, after):
     return ACT_NORMAL
 
 def _classify(acct_status, tamper, drop_pct, leakage, sap):
-    """Two-class + violation/inspection cause classification per yesterday's rules.
-    Returns one of the CAUSE_* constants."""
     z9 = bool(sap and sap.get("violation"))
     zm = bool(sap and sap.get("inspection"))
-
-    # Tampering / violation takes precedence — direct evidence
     if z9 or tamper or (drop_pct is not None and drop_pct >= TAMPER_DROP_PCT):
         return CAUSE_VIOLATION if z9 else CAUSE_TAMPER
     if zm:
@@ -327,26 +315,14 @@ def _scenario(acct_status, activity):
     if acct_status == ACCT_INACTIVE or activity in (ACT_ZERO, ACT_FLAT):
         return SCEN_MOVED_OUT
     if acct_status == ACCT_ACTIVE:
-        return SCEN_ACTIVE    # changed — don't require consumption=Normal/High; account status Active + not zero/flat is enough
+        return SCEN_ACTIVE
     return SCEN_UNKNOWN
 
 def _violation_amount(m3, meta):
-    """AED amount from m³ at risk × tariff (premise-type specific)."""
     if m3 is None or not TARIFF_AED_PER_M3:
         return None
     rate = TARIFF_AED_PER_M3.get(str(meta.get("PremiseType") or "")) or TARIFF_AED_PER_M3.get("Flat")
     return round(m3 * rate, 1) if rate else None
-
-# ── Case investigation (shadow mode, simplified — same pattern as A4/A6) ──
-
-CAUSES = {
-    "missing_nrv": ("Missing NRV", "Install NRV", "Meter Services"),
-    "possible_tampering": ("Possible tampering", "Revenue Protection inspection", "Revenue Protection"),
-    "violation_z9": ("Violation (Z9)", "Revenue Protection violation follow-up", "Revenue Protection"),
-    "inspection_zm": ("Inspection / replacement (ZM)", "Check field inspection status", "Meter Services"),
-    "leakage_inactive": ("Leakage (inactive)", "Premise note — closed valve / leakage", "Meter Services"),
-    "insufficient_evidence": ("Insufficient evidence", "Review by a person", "Revenue Protection"),
-}
 
 def build(servers):
     rep = Report(AGENT_TITLE)
@@ -361,8 +337,6 @@ def build(servers):
     f_desc = alarm_es.resolve(INDEX_ALARM, "AlarmDescription", default="AlarmDescription")
     f_at = alarm_es.resolve(INDEX_ALARM, "CreatedAt", default="CreatedAt")
     f_msn = alarm_es.resolve(INDEX_ALARM, "MSN.keyword", default="MSN.keyword")
-    f_mtype = alarm_es.resolve(INDEX_ALARM, MTYPE_FIELD, default=MTYPE_FIELD)
-    f_usn = alarm_es.resolve(INDEX_ALARM, USN_FIELD + ".keyword", default=USN_FIELD + ".keyword")
     meta_src = ["MSN", "USN", "ContractAccount", "PremiseType", "AccountClassDesc", "MaterialCode",
                 "ConnectionObject", "geoloc", "MaeterStatus"]
 
@@ -375,7 +349,9 @@ def build(servers):
         rep.banner.append(f"DATA STALE — latest meter alarm {fmt_dt(latest)}")
     end = (latest + timedelta(seconds=1)).isoformat()
     win = rng(f_at, gte=(latest - timedelta(days=WINDOW_DAYS)).isoformat(), lt=end)
-    reverse, tamper_q, leakage_q = _phrases(f_desc, REVERSE_PHRASES), _phrases(f_desc, TAMPER_PHRASES), _phrases(f_desc, LEAKAGE_PHRASES)
+    reverse = _phrases(f_desc, REVERSE_PHRASES)
+    tamper_q = _phrases(f_desc, TAMPER_PHRASES)
+    leakage_q = _phrases(f_desc, LEAKAGE_PHRASES)
 
     def q_overview():
         return alarm_es.search(INDEX_ALARM, {
@@ -471,24 +447,27 @@ def build(servers):
                                      "drop_pct": round((wb - wa) / wb * 100, 1) if wb else None,
                                      "m3_at_risk": round(max(0.0, wb - wa) * wdays, 1)}
                 win_drops[key] = wd
+        matched = len(set(drops) & set(ids))
+        decision("consumption joined", f"{matched} of {len(ids)} reverse-flow meters have consumption from {INDEX_READS}")
 
-    # ── Account status (activeaccountupd-2026) ──
+    # Account status
     accounts = _load_accounts(es, ids)
     if accounts:
         decision("active accounts loaded", f"{len(accounts)} of {len(ids)} reverse-flow meters matched {INDEX_ACCOUNTS}")
     else:
-        rep.issue(f"{INDEX_ACCOUNTS} not readable or empty: account status classification is not applied; "
-                  f"all meters are treated as Unknown.")
+        rep.issue(f"{INDEX_ACCOUNTS} not readable or empty: account status classification is not applied.")
 
-    # ── SAP notifications (QMART=Z9 violation / QMART=ZM inspection) ──
+    # SAP notifications
     contract_accounts = list({str(_s(_meta(b).get("ContractAccount"))) for b in mb if _meta(b).get("ContractAccount")})
     sap_notifs = _load_sap_notifs(es, contract_accounts)
     if sap_notifs:
+        z9n = sum(1 for v in sap_notifs.values() if v.get("violation"))
+        zmn = sum(1 for v in sap_notifs.values() if v.get("inspection"))
         decision("sap notifications loaded",
-                 f"{len(sap_notifs)} of {len(contract_accounts)} reverse-flow contract accounts have SAP notifications")
+                 f"{len(sap_notifs)} of {len(contract_accounts)} reverse-flow contract accounts have SAP notifications "
+                 f"(Z9: {z9n}, ZM: {zmn})")
     elif SAP_NOTIF_ENABLED:
-        rep.issue(f"{INDEX_NOTIF} not readable or no notifications for reverse-flow accounts: "
-                  f"violation (Z9) and inspection (ZM) enrichment is unavailable.")
+        rep.issue(f"{INDEX_NOTIF} not readable or no notifications for reverse-flow accounts.")
 
     rows = []
     for b in mb:
@@ -496,7 +475,6 @@ def build(servers):
         m = _meta(b)
         acct = accounts.get(k) or {}
         acct_status = _account_status(acct)
-        # contract account from alarm doc (fallback to account index)
         ca = _s(m.get("ContractAccount")) or _s(acct.get("AccountNumber"))
         sap = sap_notifs.get(str(ca)) if ca else None
         if suppressed(k) or suppressed(m.get("ContractAccount", "")):
@@ -536,7 +514,6 @@ def build(servers):
         })
     rows.sort(key=lambda r: (-(r["aed"] or 0), -(r["m3"] or 0), -r["alarms"]))
 
-    # ── Sections ──
     by_acct = {a: [r for r in rows if r["account_status"] == a] for a in (ACCT_ACTIVE, ACCT_INACTIVE, ACCT_UNKNOWN)}
     by_cause = {}
     for r in rows:
@@ -547,7 +524,7 @@ def build(servers):
     violation_meters = [r for r in rows if r["sap_violation"]]
     violation_aed = sum(r["aed"] or 0 for r in violation_meters)
 
-    # 1. Account status (first filter)
+    # Section 1 — account status
     arows = [[a, fmt_num(len(v)), fmt_num(sum(r["m3"] or 0 for r in v)),
               fmt_num(sum(r["aed"] or 0 for r in v)), fmt_num(sum(1 for r in v if r["sap_violation"]))]
              for a, v in by_acct.items() if v]
@@ -556,7 +533,7 @@ def build(servers):
                          arows))
     rep.chart("Meters by account status", "bar", [(a, len(v)) for a, v in by_acct.items() if v], y="Meters")
 
-    # 2. Cause class
+    # Section 2 — cause
     crows = [[c, fmt_num(len(v)), fmt_num(sum(r["alarms"] for r in v)),
               fmt_num(sum(r["m3"] or 0 for r in v)), fmt_num(sum(r["aed"] or 0 for r in v)),
               CLASS_ACTION.get(c, "—")] for c, v in by_cause.items()]
@@ -566,7 +543,7 @@ def build(servers):
                   f"tampering (Z9), leakage present or not. Violation amount is m³ at risk × premise-type tariff._")
     rep.chart("Reverse-flow meters by cause", "donut", [(c, len(v)) for c, v in by_cause.items()])
 
-    # 3. Scenario (MoM 1.2)
+    # Section 3 — scenario
     srows = [[s, fmt_num(len(v)), fmt_num(sum(r["m3"] or 0 for r in v)),
               fmt_num(sum(r["aed"] or 0 for r in v)),
               "Inspection candidate" if s == SCEN_ACTIVE else
@@ -575,7 +552,7 @@ def build(servers):
     rep.section("3. Reverse flow by scenario (MoM 1.2)",
                 md_table(["Scenario", "Meters", "Est. m³/month", "Est. violation AED", "Action"], srows))
 
-    # 4. Ranked list (top 40)
+    # Section 4 — ranked
     hd = ["Meter (MSN)", "Contract account", "Account status", "Cause", "Consumption",
           "Region", "District", "Alarms", "Est. m³/month", "Est. AED",
           "Z9", "ZM", "Action"]
@@ -589,7 +566,7 @@ def build(servers):
     rep.section("4. Premises ranked by violation amount / volume at risk",
                 md_table(hd, lrows, LIST_LIMIT, len(rows)))
 
-    # 5. Drill-downs (detail tables) — for the Streamlit "View list"
+    # Drill-downs
     dcols = ["Meter (MSN)", "Contract account", "Account status", "Cause", "Consumption",
              "Region", "District", "Alarms", "Est. m³/month", "Est. AED",
              "Z9 violation", "ZM inspection", "Action"]
@@ -609,11 +586,9 @@ def build(servers):
     rep.detail("inactive", "Inactive / moved-out with reverse flow", dcols,
                [drow(r) for r in by_scen[SCEN_MOVED_OUT]], total=len(by_scen[SCEN_MOVED_OUT]))
     rep.detail("violation_z9", "Violation (QMART=Z9)", dcols,
-               [drow(r) for r in violation_meters], total=len(violation_meters),
-               note="Meters with a SAP QMART=Z9 violation notification. Direct evidence of tampering/violation.")
+               [drow(r) for r in violation_meters], total=len(violation_meters))
     rep.detail("inspection_zm", "Inspection / replacement (QMART=ZM)", dcols,
-               [drow(r) for r in rows if r["sap_inspection"]], total=sum(1 for r in rows if r["sap_inspection"]),
-               note="Meters with a SAP QMART=ZM meter inspection / replacement notification.")
+               [drow(r) for r in rows if r["sap_inspection"]], total=sum(1 for r in rows if r["sap_inspection"]))
     rep.detail("missing_nrv", "Missing NRV", dcols, [drow(r) for r in by_cause.get(CAUSE_NRV, [])],
                total=len(by_cause.get(CAUSE_NRV, [])))
     rep.detail("possible_tampering", "Possible tampering (no Z9 yet)", dcols,
